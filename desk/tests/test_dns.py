@@ -827,8 +827,10 @@ class PowerdnsZoneTest(unittest.TestCase):
         )
         pdns.set_docs(merged_domain())
         pdns.lookup_map = {'$ip_web1': '172.17.1.10'}
-        with pdns, self.assertRaises(httpx.HTTPStatusError):
+        with pdns, self.assertRaises(httpx.HTTPStatusError) as raised:
             pdns.create()
+        # the reason PowerDNS gave ends up in the worker log through this
+        self.assertIn('bad record', str(raised.exception))
 
     def test_the_api_key_is_sent(self):
         api = PowerdnsApiStub()

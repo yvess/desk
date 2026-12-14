@@ -76,7 +76,14 @@ class Powerdns(DnsBase):
     def _request(self, method, url, **kwargs):
         """Every call raises on an error status -- nothing is swallowed."""
         response = self.api.request(method, url, **kwargs)
-        response.raise_for_status()
+        if response.is_error:
+            # PowerDNS gives the reason in the body; httpx's own message has
+            # only the status, and the worker log is where an operator looks
+            raise httpx.HTTPStatusError(
+                f"{response.status_code} for {method} {response.url}: "
+                f"{response.text}",
+                request=response.request, response=response,
+            )
         return response
 
     def set_domain(self, domain):
