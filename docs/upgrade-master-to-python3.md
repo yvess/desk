@@ -2,7 +2,7 @@
 
 This is the operator's path from an installation running the `master` branch
 (Python 2, CouchDB 1.6.1, PowerDNS 4.x-era) to the `main` branch (Python 3.14,
-CouchDB 3.5.2, PowerDNS 5.0).
+CouchDB 3.5.2, PowerDNS 5.1).
 
 It is a **migration, not an in-place upgrade**: the CouchDB data files cannot be
 upgraded across 1.x → 3.x, so the new database is filled by replication from the
@@ -446,7 +446,7 @@ F=/data/pdns_$NS1.sqlite3
 S=/etc/powerdns/powerdns-upgrade-4.x-to-5.0.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
-  yvess/desk-dns:0.5.0 \
+  yvess/desk-dns:0.6.0-pdns5.1.7 \
   sh -c "cp $F $F.bak && sqlite3 $F < $S && echo upgraded"
 ```
 
@@ -463,7 +463,7 @@ Q=/opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
   -v $DESK/src:/opt/app \
-  yvess/desk-dns:0.5.0 \
+  yvess/desk-dns:0.6.0-pdns5.1.7 \
   sh -c "sqlite3 $F < $Q && echo quoted"
 ```
 
@@ -548,13 +548,13 @@ F=/data/pdns_$NS2.sqlite3
 S=/etc/powerdns/powerdns-upgrade-4.x-to-5.0.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
-  yvess/desk-dns:0.5.0 \
+  yvess/desk-dns:0.6.0-pdns5.1.7 \
   sh -c "cp $F $F.bak && sqlite3 $F < $S && echo upgraded"
 Q=/opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
   -v $DESK/src:/opt/app \
-  yvess/desk-dns:0.5.0 \
+  yvess/desk-dns:0.6.0-pdns5.1.7 \
   sh -c "sqlite3 $F < $Q && echo quoted"
 cd $DESK
 docker stack deploy -c docker-compose.yml \
@@ -716,11 +716,11 @@ on each node, and deploy the old compose files.
 |---|---|---|
 | Python | 2.7, `couchdbkit` + `restkit` | **3.14**, `httpx` (9 direct deps) |
 | CouchDB | 1.6.1 (custom `yvess/couchdb` image) | **3.5.2**, official image |
-| PowerDNS | 4.x-era, worker writes its **sqlite file directly** | **5.0.7**, worker uses the **HTTP API** |
+| PowerDNS | 4.x-era, worker writes its **sqlite file directly** | **5.1.7**, worker uses the **HTTP API** |
 | `desk_pad` | served by CouchDB (`httpd_global_handlers` + vhost `_rewrite`) | served by **nginx**, API under `/api/...` |
 | Compose | list-style environment, `links:` | mappings, service DNS, healthchecks |
 | Build | two `Makefile`s, `etc.tar.gz` | `desk/taskfile.sh` |
-| Images | alpine 3.14/3.16, s6-overlay 3.0 | alpine 3.24, s6-overlay 3.2.3.2 |
+| Images | alpine 3.14/3.16, s6-overlay 3.0 | alpine 3.24 (worker) / 3.25 (dns), s6-overlay 3.2.3.2 |
 
 **`worker.conf`.** The DNS workers' config is written by the image from the
 environment, so there is nothing to edit by hand; this is what it turns into.
@@ -781,7 +781,7 @@ That job moves to nginx.
 
 **`dnsa` / `dnsb` / `foreman`**
 
-- Images `yvess/desk-dns:0.5.0` and `yvess/desk-worker:0.5.0`. They are
+- Images `yvess/desk-dns:0.6.0-pdns5.1.7` and `yvess/desk-worker:0.5.0`. They are
   independent of each other, so a PowerDNS update rebuilds only `desk-dns` (see
   the PowerDNS runbook, *Updating PowerDNS itself*).
 - New environment: `COUCHDB_HOST` / `COUCHDB_PORT` replace the link name,
@@ -826,7 +826,7 @@ services:
       retries: 20
 
   dnsa:
-    image: yvess/desk-dns:0.5.0
+    image: yvess/desk-dns:0.6.0-pdns5.1.7
     hostname: ns1.example.ch
     environment:
       TERM: xterm-256color
@@ -944,7 +944,7 @@ networks:
 ```yaml
 services:
   dnsb:
-    image: yvess/desk-dns:0.5.0
+    image: yvess/desk-dns:0.6.0-pdns5.1.7
     hostname: ns2.example.ch
     environment:
       TERM: xterm-256color

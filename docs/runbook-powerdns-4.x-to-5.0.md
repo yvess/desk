@@ -6,7 +6,8 @@ it applies to any host whose PowerDNS database predates 5.0, whatever else is
 being upgraded.
 
 Verified against `yvess/desk-dns:0.4.0` (pdns 5.0.7) with a database built from
-the pre-upgrade 2014 schema.
+the pre-upgrade 2014 schema. The gsqlite3 schema is the same in 5.0 and 5.1
+(`yvess/desk-dns:0.6.0-pdns5.1.7`, pdns 5.1.7), so nothing here changes for 5.1.
 
 The worker no longer writes PowerDNS's database, but PowerDNS still stores zones
 in it, and 5.0 will not start on a 4.x-era schema:
@@ -114,6 +115,8 @@ cd desk
 ./taskfile.sh build_dns       # the worker image is not touched
 ```
 
-Bump `DNS_VERSION` in `desk/taskfile.sh` and the `yvess/desk-dns` tag in
-`docker-compose.yml` with it. If the packaged pdns crossed a schema version,
+Raise `DNS_VERSION` in `desk/taskfile.sh` and set `PDNS_VERSION` to what the new
+image contains (`docker run --rm --entrypoint "" <image> pdns_server --version`).
+The tag carries both, `<image version>-pdns<pdns version>`, for example
+`yvess/desk-dns:0.6.0-pdns5.1.7`; use the same tag in `docker-compose.yml`. If the packaged pdns crossed a schema version,
 this runbook applies again on the first start.

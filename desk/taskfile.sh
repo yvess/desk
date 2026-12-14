@@ -4,7 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 WORKER_VERSION=0.5.0
-DNS_VERSION=0.5.0
+# the dns image tag carries both versions: the image's own, and the PowerDNS
+# it contains (`pdns_server --version` in the built image)
+DNS_VERSION=0.6.0
+PDNS_VERSION=5.1.7
+DNS_TAG="${DNS_VERSION}-pdns${PDNS_VERSION}"
 REGISTRY=yvess
 PUSH_PLATFORMS=linux/amd64,linux/arm64
 # buildx auto-creates a "docker" driver builder named after the active context.
@@ -30,7 +34,7 @@ _buildx_worker() {
 _buildx_dns() {
     docker buildx build "$@" \
         --build-arg BUILDKIT_INLINE_CACHE=1 \
-        -t "${REGISTRY}/desk-dns:${DNS_VERSION}" \
+        -t "${REGISTRY}/desk-dns:${DNS_TAG}" \
         -f docker/dns/Dockerfile docker
 }
 
@@ -62,7 +66,7 @@ push() {
 
 pull() {
     docker pull "${REGISTRY}/desk-worker:${WORKER_VERSION}"
-    docker pull "${REGISTRY}/desk-dns:${DNS_VERSION}"
+    docker pull "${REGISTRY}/desk-dns:${DNS_TAG}"
 }
 
 # Load the dev fixture set into the running stack's CouchDB. The fixtures are

@@ -44,8 +44,9 @@ point at the doc that holds it.
 stored in CouchDB and reached over plain HTTP with `httpx` (`CouchDBClient` and
 helpers like `get_doc`, `encode_json` in `desk/utils.py`); `couchdbkit` is gone.
 
-Active work is on the `python3` branch: a Python 2 → Python 3 port. When
-resolving conflicts against `master`, prefer the Python 3 idioms
+Active work is on `main`, which holds the Python 2 → Python 3 port and is what
+production runs since 2026-12-14. `master` is the old Python 2 line. If
+anything still has to be merged from `master`, prefer the Python 3 idioms
 (`.values()` not `.itervalues()`, `print(...)`, f-strings, `get_doc`/`encode_json`)
 but keep any newer logic that only exists on `master`.
 
