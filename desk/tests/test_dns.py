@@ -105,6 +105,17 @@ class DnsValidatorTestCase(unittest.TestCase):
 
         self.assertFalse(self.validator(answers=answers).do_check())
 
+    def test_a_wrong_address_is_named_with_both_values(self):
+        answers = {**self.ANSWERS, ('www.test', 'A'): ['172.17.1.99']}
+        validator = self.validator(answers=answers)
+
+        validator.do_check()
+
+        self.assertEqual(validator.mismatches, [
+            "ns1.localhost A www.test: document has '172.17.1.20', "
+            "nameserver answers ['172.17.1.99']"
+        ])
+
     def test_a_missing_record_is_invalid_not_an_error(self):
         """A nameserver that never got the record answers NXDOMAIN."""
         answers = {

@@ -157,10 +157,13 @@ class DnsCheckCommand(SettingsCommandDb):
                     f"domain {domain} not found in {self.db.db_name}"
                 )
             doc = MergedDoc(self.db, AttributeDict(rows[0]['doc'])).doc
-            valid = DnsValidator(
+            validator = DnsValidator(
                 doc, lookup=lookup, lookup_map=lookup_map
-            ).do_check()
+            )
+            valid = validator.do_check()
             print(f"{'ok  ' if valid else 'FAIL'} {domain}")
+            for mismatch in validator.mismatches:
+                print(f"     {mismatch}")
             if not valid:
                 failed.append(domain)
         print(f"{len(domains) - len(failed)}/{len(domains)} zones match")

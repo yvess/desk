@@ -475,6 +475,7 @@ class StubValidator:
     map_doc_id = 'map-ips'
     built = []
     valid = {}
+    mismatches = []
 
     def __init__(self, doc, lookup=None, lookup_map=None):
         self.doc = doc
@@ -493,6 +494,7 @@ class DnsCheckCommandTestCase(unittest.TestCase):
         MergedDoc.cache = {}
         StubValidator.built = []
         StubValidator.valid = {}
+        StubValidator.mismatches = []
         self.couch = CouchStub(
             views={'domain_by_name': [
                 {'id': 'domain-a', 'key': 'a.ch', 'doc': {
@@ -554,6 +556,17 @@ class DnsCheckCommandTestCase(unittest.TestCase):
         self.assertFalse(self.run_command(target='a.ch'))
         self.assertIn('FAIL a.ch', self.output.getvalue())
         self.assertIn('0/1 zones match', self.output.getvalue())
+
+    def test_a_failing_zone_lists_the_records_that_do_not_match(self):
+        StubValidator.valid = {'a.ch': False}
+        StubValidator.mismatches = ['ns1.a.ch A www.a.ch: document has ...']
+
+        self.run_command(target='a.ch')
+
+        self.assertIn(
+            'FAIL a.ch\n     ns1.a.ch A www.a.ch: document has ...\n',
+            self.output.getvalue(),
+        )
 
     def test_nameserver_overrides_are_split_and_the_map_is_read(self):
         self.run_command(target='a.ch', nameservers=['ns1.a.ch=127.0.0.1'])

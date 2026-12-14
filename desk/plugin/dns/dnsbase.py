@@ -26,8 +26,11 @@ class DnsValidator(object):
         # the `$ip_` map, so those values can be compared
         self.lookup_map = lookup_map or {}
         self.valid = []
+        # one line per record that does not match, for dns-check to print
+        self.mismatches = []
 
     def _setup_resolver(self, ns):
+        self.nameserver = ns
         # a nameserver without an override is looked up the normal way
         self.resolver.nameservers = [
             self.lookup.get(ns) or gethostbyname(ns)
@@ -81,14 +84,16 @@ class DnsValidator(object):
     def _validate(self, record_type, item_key, q_key='domain',
                   answer_attr='address'):
         for item in self.doc.get(record_type.lower(), []):
-            answers = self._answers(
-                self._query_name(item, q_key), record_type, answer_attr
-            )
+            name = self._query_name(item, q_key)
+            answers = self._answers(name, record_type, answer_attr)
             is_fqdn = any(answer.endswith(".") for answer in answers)
-            self.valid.append(
-                self._expected(item, item_key, record_type, is_fqdn)
-                in answers
-            )
+            expected = self._expected(item, item_key, record_type, is_fqdn)
+            self.valid.append(expected in answers)
+            if expected not in answers:
+                self.mismatches.append(
+                    f"{self.nameserver} {record_type} {name}: document has "
+                    f"{expected!r}, nameserver answers {answers or 'nothing'}"
+                )
 
     def _checked(self):
         is_valid = all(self.valid)
