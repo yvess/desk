@@ -58,6 +58,19 @@ Run it once. SQLite has no `ADD COLUMN IF NOT EXISTS`, so a second run reports
 `duplicate column name: options` and carries on through the rest; that message is
 how you can tell a database was already upgraded.
 
+**Quote the old TXT records too.** The Python 2 worker wrote TXT content
+without quotes. PowerDNS 5.0 still answers DNS queries for such a record, but
+its API answers 500 for the whole zone, and the worker reads a zone through the
+API before every change. `powerdns-quote-txt.sql`, next to the upgrade script in
+the repository (`desk/docker/dns/etc/powerdns/`), fixes them; run it right after
+the schema upgrade, with pdns still stopped. In the shell from above, where the
+repository is mounted at `/opt/app`:
+
+```bash
+sqlite3 /var/services/powerdns/pdns_$(hostname).sqlite3 \
+    < /opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
+```
+
 Migrating this way keeps the existing serials, which is what secondaries
 transferring from the host depend on.
 
@@ -72,6 +85,12 @@ rm /var/services/powerdns/pdns_$(hostname).sqlite3   # pdns-init recreates it
 
 That restarts every serial at today's date, so prefer the schema migration
 wherever anything transfers zones from this host.
+
+It also throws away everything in the database that is not in CouchDB: DNSSEC
+keys, CAA records and any zone maintained by hand. Check for those first
+(`SELECT count(*) FROM cryptokeys;`,
+`SELECT type, count(*) FROM records GROUP BY type;`) and do not take this path
+if there are any.
 
 **Afterwards**, confirm the result with `./dworker dns-check`, which reads every
 zone back over DNS and compares it with the CouchDB documents.

@@ -320,6 +320,21 @@ curl -s -u "$A" $NEW/_users/_all_docs; echo
 `"docs_written":1`, and the user is listed with the same revision as on the old
 server.
 
+Last, the database's permissions. CouchDB 3.x creates a database for admins
+only, where 1.6 let every valid user in, so a non-admin login gets 403 on
+everything until it is named as a member:
+
+```bash
+curl -s -u "$A" $NEW/desk_drawer/_security; echo
+D='"admins":{"names":[],"roles":["_admin"]}'
+M='"members":{"names":["inspector"],"roles":["_admin"]}'
+curl -s -u "$A" -X PUT -d "{$D,$M}" $NEW/desk_drawer/_security; echo
+```
+
+The first line shows the default, `{"members":{"roles":["_admin"]},...}`; the
+`PUT` answers `{"ok":true}`. If the old database had a `_security` object of
+its own (`curl $OLD/desk_drawer/_security`), carry that over instead.
+
 ### 6. Primary node — bring the documents to the current version
 
 `dworker migrate` stamps `version = 1` on every document and rewrites the two
@@ -594,6 +609,12 @@ when the document is saved. `./dworker dns-check <domain>` rechecks one zone.
 > `extra_hosts`. Make sure they are the current public addresses — a stale one
 > makes every zone look wrong on that nameserver.
 
+> **Do not repair zones with `./dworker dns-rebuild-powerdns` without a domain
+> argument** if the PowerDNS database holds anything that is not in CouchDB —
+> DNSSEC keys, CAA records, zones added by hand. Without a domain it deletes
+> every zone first, and those with them. With a domain it patches that zone in
+> place and leaves such data alone, as a normal update does.
+
 ### 11. Frontend
 
 CouchDB 3.x no longer serves the pad or the `_rewrite` routes, so nginx does
@@ -650,8 +671,9 @@ docker stack deploy -c docker-compose.yml \
 docker service ls | grep ${STACK}_nginx
 ```
 
-Then, in the browser: log in, open a domain, change a record and save. The
-order goes through the foreman to both DNS workers; afterwards
+Then, in the browser: log in, open a domain, add a record under a name the
+zone does not use yet, and save. The order goes through the foreman to both DNS
+workers; afterwards
 
 ```bash
 dig +short @<ns1 address> <domain> SOA
@@ -659,6 +681,19 @@ dig +short @<ns2 address> <domain> SOA
 ```
 
 show a higher serial on both nameservers.
+
+If the order stays open, the reason is in the DNS workers' logs
+(`var/worker/log/<nameserver>.log`). PowerDNS now rejects a change the old
+worker would have written straight into the database, and says why:
+
+```
+ERROR:_do_task:task failed on domain-...: 422 for PATCH .../zones/example.ch.:
+{"error": "RRset test.example.ch. IN TXT: Conflicts with pre-existing RRset"}
+```
+
+That one is a record added under a name that already has a CNAME. The whole
+update is refused, so the zone is unchanged; correct the document and save
+again.
 
 ### 12. Clean up
 
