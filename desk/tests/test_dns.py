@@ -154,6 +154,16 @@ class DnsValidatorTestCase(unittest.TestCase):
 
         self.assertTrue(validator.do_check())
 
+    def test_a_map_variable_the_map_lacks_is_invalid_not_an_error(self):
+        doc = dict(self.DOC, a=[{'host': 'www', 'ip': '$ip_gone'}])
+        validator = DnsValidator(
+            doc, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=StubResolver(self.ANSWERS),
+            lookup_map={'$ip_web1': '172.17.1.20'},
+        )
+
+        self.assertFalse(validator.do_check())
+
     def test_a_nameserver_without_an_override_is_looked_up(self):
         """`-n` overrides one nameserver; the others still resolve."""
         doc = dict(self.DOC, nameservers=['ns1.localhost', 'ns2.localhost'])

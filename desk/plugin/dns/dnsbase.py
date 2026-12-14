@@ -62,7 +62,9 @@ class DnsValidator(object):
         if record_type == 'TXT':
             value = txt_plain(value)
         if value.startswith('$ip_'):
-            value = self.lookup_map[value]
+            # a variable the map does not have stays as it is: it matches no
+            # answer, so the zone is reported invalid instead of ending the run
+            value = self.lookup_map.get(value, value)
         if is_fqdn and not value.endswith("."):
             # an MX host is already qualified; the rest name this zone
             zone = None if record_type == "MX" else self.domain
