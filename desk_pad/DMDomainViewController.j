@@ -281,7 +281,17 @@
 
 - (void)saveModel:(id)sender
 {
-    var item = [self lastSelectedObject];
+    var item = [self lastSelectedObject],
+        problems = [item problems];
+
+    // PowerDNS refuses these; the order would only fail later
+    if ([problems count] > 0)
+    {
+        var message = [CPString stringWithFormat:@"domain: %@ \nnot saved\n\n%@",
+            item.domain, problems.join("\n")];
+        [growlCenter pushNotificationWithTitle:@"error" message:message icon:TNGrowlIconError];
+        return;
+    }
 
     switch (item.state)
     {

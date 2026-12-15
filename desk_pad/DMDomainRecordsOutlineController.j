@@ -149,45 +149,52 @@
     }
 }
 
+// Whether the popover is open on this entry. This used to be read off the
+// button's title ("edit"/"save"), but row views are reused: after a reload a
+// button could say "save" for another entry, and that row's button then did
+// nothing until the page was reloaded.
+- (BOOL)isEditing:(id)domainEntry
+{
+    return popover != nil && [popover isShown] && domainEntry === [self popoverItem];
+}
+
 - (void)showPopover:(id)sender
 {
     var domainEntry = sender.domainEntry;
-    if (popover == nil) {
-        popover = [[DMPopover alloc] initWithButton:sender];
-    }
-    if ([sender title] == @'edit' && ![popover isShown])
+    if ([self isEditing:domainEntry])
     {
-        [domainOutline selectRowIndexes:[CPIndexSet indexSetWithIndex:[domainOutline rowForItem:domainEntry]] byExtendingSelection:NO];
-        var viewDomainEntry = nil,
-            viewRecordType = [viewRecordTypes objectForKey:[domainEntry className]];
-        var popViewController = [[CPViewController alloc] init];
-        [popViewController setView:[viewRecordType copy]];
-        [popover setContentViewController:popViewController];
-        var viewDomainEntry = [[popover contentViewController] view];
-        [[viewDomainEntry subviews] enumerateObjectsUsingBlock:function(view) {
-            [self objectValuesForView:view entry:domainEntry];
-        }];
-
-        [popover showRelativeToRect:nil ofView:sender preferredEdge:nil];
-        [sender setTitle: @"save"];
-        [popoverButton setTitle: @"edit"]; // previous Button
-        [self setPopoverItem:domainEntry];
-        [self setPopoverButton:sender];
-    } else if ([sender title] == @'save' && sender.domainEntry == [self popoverItem]) {
         var viewDomainEntry = [[popover contentViewController] view];
         [[viewDomainEntry subviews] enumerateObjectsUsingBlock:function(view) {
             [self objectValuesFromView:view entry:domainEntry];
         }];
-        [sender setTitle: @"edit"];
         [popover close];
         popover = nil;
+        [self setPopoverItem:nil];
         [self setLookupForDomainEntries];
         [domainOutline reloadData];
-    } else {
-        // just close in other cases
-        [popover close];
-        popover = nil;
+        return;
     }
+
+    // closed, or open on another entry: that one is dropped unsaved, as before
+    if (popover != nil && [popover isShown])
+    {
+        [popover close];
+    }
+    [popoverButton setTitle:@"edit"];
+    popover = [[DMPopover alloc] initWithButton:sender];
+    [domainOutline selectRowIndexes:[CPIndexSet indexSetWithIndex:[domainOutline rowForItem:domainEntry]] byExtendingSelection:NO];
+    var viewRecordType = [viewRecordTypes objectForKey:[domainEntry className]],
+        popViewController = [[CPViewController alloc] init];
+    [popViewController setView:[viewRecordType copy]];
+    [popover setContentViewController:popViewController];
+    [[[popViewController view] subviews] enumerateObjectsUsingBlock:function(view) {
+        [self objectValuesForView:view entry:domainEntry];
+    }];
+
+    [popover showRelativeToRect:nil ofView:sender preferredEdge:nil];
+    [sender setTitle:@"save"];
+    [self setPopoverItem:domainEntry];
+    [self setPopoverButton:sender];
 }
 @end
 
@@ -286,6 +293,8 @@
 
         [editButton setTarget:self];
         editButton.domainEntry = item;
+        // the view may come from another row, with that row's title
+        [editButton setTitle:[self isEditing:item] ? @"save" : @"edit"];
         [editButton setAction:@selector(showPopover:)];
 
         [deleteButton setTarget:self];
