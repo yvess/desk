@@ -832,6 +832,17 @@ class PowerdnsZoneTest(unittest.TestCase):
         # the reason PowerDNS gave ends up in the worker log through this
         self.assertIn('bad record', str(raised.exception))
 
+    def test_a_variable_the_map_lacks_is_named_in_the_error(self):
+        """It was a bare KeyError; the text now reaches the frontend."""
+        api = PowerdnsApiStub()
+        doc = merged_domain()
+        doc['a'][0]['ip'] = '$ip_gone'
+        with api.backend() as pdns:
+            pdns.set_docs(doc)
+            pdns.lookup_map = {'$ip_web1': '172.17.1.10'}
+            with self.assertRaisesRegex(ValueError, r'unknown variable \$ip_gone'):
+                pdns.create()
+
     def test_the_api_key_is_sent(self):
         api = PowerdnsApiStub()
         with api.backend() as pdns:
@@ -899,10 +910,21 @@ class WorkerBackendFailureTest(unittest.TestCase):
     """
 
     def test_an_unreachable_backend_marks_the_task_failed(self):
+        doc = dict(
+            merged_domain(), _id='domain-test-ch', state='new', type='domain'
+        )
+        docs = {
+            'map-ips': {'_id': 'map-ips', 'map': {'$ip_web1': '172.17.1.10'}},
+            'domain-test-ch': doc,
+            'task-1': {'_id': 'task-1', 'type': 'task', 'state': 'new'},
+        }
+        saved = []
+
         def couch(request):
-            return httpx.Response(200, json={
-                '_id': 'map-ips', 'map': {'$ip_web1': '172.17.1.10'},
-            })
+            if request.method == 'PUT':
+                saved.append(json.loads(request.content))
+                return httpx.Response(201, json={'ok': True})
+            return httpx.Response(200, json=docs[request.url.path.split('/')[-1]])
 
         worker = object.__new__(Worker)
         worker.logger = logging.getLogger('desk.test')
@@ -916,13 +938,13 @@ class WorkerBackendFailureTest(unittest.TestCase):
         worker.settings = ObjectDict(
             powerdns_api_url='http://127.0.0.1:9', powerdns_api_key='devkey'
         )
-        doc = AttributeDict(dict(merged_domain(), state='new', type='domain'))
 
         with self.assertLogs('desk.test', level='ERROR') as logged:
-            failed = worker._do_task(doc)
+            worker._run_tasks(task_id='task-1', docs=['domain-test-ch'])
 
-        self.assertFalse(failed)
         self.assertIn('task failed on', logged.output[0])
+        self.assertEqual(saved[0]['state'], 'error')
+        self.assertIn('(domain-test-ch): ', saved[0]['text'])
 
 
 if __name__ == '__main__':

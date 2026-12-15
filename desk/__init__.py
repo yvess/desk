@@ -63,22 +63,48 @@ class Worker(object):
             if task_doc.provider in provider_lookup:
                 self._run_tasks(task_id=task_doc._id, docs=task_doc.docs)
 
+    def _error_text(self, error):
+        """What the frontend shows for a failed task: the backend's own
+        reason when it gave one, without the URL and status around it."""
+        if isinstance(error, httpx.HTTPStatusError):
+            try:
+                return error.response.json()['error']
+            except (ValueError, KeyError, TypeError):
+                pass
+        if isinstance(error, httpx.HTTPError):
+            return str(error)
+        return f"{type(error).__name__}: {error}"
+
     def _run_tasks(self, task_id, docs):
-        successfull_tasks = []
+        errors = []
         for doc_id in docs:
             doc = get_doc(self.db.get(doc_id))
+            name = f"{doc.domain} ({doc_id})" if 'domain' in doc else doc_id
             self.logger.info(f'do task {task_id}')
-            was_successfull = self._do_task(doc)
-            successfull_tasks.append(was_successfull)
+            try:
+                was_successfull = self._do_task(doc)
+            except Exception as error:
+                # Whatever a task raises fails that task and nothing else:
+                # the backend rejecting a change, or a document the code
+                # cannot handle (a $ip_ variable the map does not have). Let
+                # out, it would take down the _changes queue with it.
+                self.logger.exception("task failed on %s: %s", doc_id, error)
+                errors.append(f"{name}: {self._error_text(error)}")
+            else:
+                if not was_successfull:
+                    errors.append(f"{name}: task failed")
         task_doc = get_doc(self.db.get(task_id))
-        if all(successfull_tasks):
+        if errors:
+            # the foreman copies the reason into the order, which is what
+            # the frontend shows; the log alone reaches nobody
+            task_doc.state = 'error'
+            task_doc.text = "\n".join(errors)
+            self.db.put(url=task_doc._id, content=encode_json(task_doc))
+            self.logger.info(f'task error doc_id: {task_doc._id}')
+        else:
             task_doc.state = 'done'
             self.db.put(url=task_doc._id, content=encode_json(task_doc))
             self.logger.info(f'task done doc_id: {task_doc._id}')
-        else:
-            task_doc.state = 'error'
-            self.db.put(url=task_doc._id, content=encode_json(task_doc))
-            self.logger.info(f'task error doc_id: {task_doc._id}')
 
     def _do_task(self, doc):
         if doc.type in self.provides:
@@ -97,17 +123,7 @@ class Worker(object):
                 if ServiceClass:
                     with ServiceClass(self.settings) as service:
                         updater = Updater(self.db, doc, service)
-                        try:
-                            return updater.do_task()
-                        except httpx.HTTPError as error:
-                            # The backend rejects bad changes now instead of
-                            # logging and carrying on. Report the task failed
-                            # rather than letting the exception out, which
-                            # would take down the _changes queue with it.
-                            self.logger.error(
-                                "task failed on %s: %s", doc._id, error
-                            )
-                            return False
+                        return updater.do_task()
         else:
             self.logger.error("I doesn't provide the requested service")
             raise Exception("I doesn't provide the requested service")
@@ -224,7 +240,7 @@ class Foreman(Worker):
             created = True
         return created
 
-    def _update_order(self, tasks):  # tasks_done changes filter
+    def _update_order(self, tasks):  # tasks_done changes filter: done and error
         for task in tasks:
             task_doc = AttributeDict(task['doc'])
             order_doc = get_doc(self.db.get(task_doc.order_id))
@@ -234,16 +250,40 @@ class Foreman(Worker):
                 continue
             if 'providers_done' not in order_doc:
                 order_doc.providers_done = []
+            if 'providers_failed' not in order_doc:
+                order_doc.providers_failed = {}
             providers = list(order_doc.providers.keys())
             providers_done = order_doc.providers_done
-            providers_done.append(task_doc.provider)
-            task_doc.state = 'done_checked'
+            providers_failed = order_doc.providers_failed
+            if task_doc.state == 'error':
+                providers_failed[task_doc.provider] = task_doc.get('text', '')
+                task_doc.state = 'error_checked'
+            else:
+                providers_done.append(task_doc.provider)
+                task_doc.state = 'done_checked'
             self.db.put(url=task_doc._id, content=encode_json(task_doc))
             order_doc._rev = self.db.put(url=order_doc._id, content=encode_json(order_doc)).rev
             self.logger.info(
                 f'updating order for task {task_doc._id}, state: {order_doc.state}'
             )
-            if sorted(providers) == sorted(providers_done):
+            # the order is settled once every provider has answered, so a
+            # partial failure is reported once, with both sides in the text
+            if sorted(providers) != sorted(providers_done + list(providers_failed)):
+                continue
+            if providers_failed:
+                # The documents stay as they are: still new/changed/delete,
+                # active_rev at the last good revision. The next order sends
+                # them again.
+                order_doc.state = 'error'
+                order_doc.text = "\n".join(
+                    [f"{p}: failed: {providers_failed[p]}" for p in sorted(providers_failed)]
+                    + [f"{p}: applied" for p in sorted(providers_done)]
+                    + ["Nothing was marked active. Correct the document"
+                       " and send a new order."]
+                )
+                self.db.put(url=order_doc._id, content=encode_json(order_doc))
+                self.logger.info(f'order state: {order_doc.state}')
+            else:
                 order_doc.state = 'done'
                 update_docs_id = []
                 [update_docs_id.extend(v) for v in order_doc.providers.values()]

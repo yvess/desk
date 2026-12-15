@@ -110,6 +110,8 @@ class Powerdns(DnsBase):
         if name == 'cname':
             return fqdn(value)
         if value.startswith('$ip_'):
+            if value not in self.lookup_map:
+                raise ValueError(f"unknown variable {value}")
             return self.lookup_map[value]
         return value
 

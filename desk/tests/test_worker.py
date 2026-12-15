@@ -9,10 +9,10 @@ import unittest
 
 import httpx
 
-from desk import Worker
+from desk import Foreman, Worker
 from desk.plugin.base import Updater
 from desk.plugin.dns.powerdns import Powerdns
-from desk.utils import AttributeDict, CouchDBClient, ObjectDict
+from desk.utils import AttributeDict, CouchDBClient, ObjectDict, decode_json
 
 
 def client(handler):
@@ -147,6 +147,175 @@ class ProcessTasksTestCase(unittest.TestCase):
 
     def test_a_provider_this_worker_does_not_have_is_skipped(self):
         self.assertEqual(self.dispatches({'mail': [{'name': 'mx1'}]}), [])
+
+
+class FakeCouch:
+    """Documents by id behind the HTTP boundary; GET and PUT only."""
+
+    def __init__(self, docs):
+        self.docs = {doc['_id']: doc for doc in docs}
+        self.design_puts = []
+
+    def handler(self, request):
+        doc_id = request.url.path.removeprefix('/desk_drawer/')
+        if request.method == 'PUT':
+            if doc_id.startswith('_design/'):
+                self.design_puts.append(doc_id)
+            else:
+                self.docs[doc_id] = decode_json(request.content)
+            return httpx.Response(201, json={'ok': True})
+        if doc_id in self.docs:
+            return httpx.Response(200, json=self.docs[doc_id])
+        return httpx.Response(
+            404, json={'error': 'not_found', 'reason': 'missing'}
+        )
+
+
+class FailedTaskTestCase(unittest.TestCase):
+    """A change the backend rejects has to reach the order, because the
+    order is what the frontend shows. It used to end in the worker's log:
+    the task went to `error` without the reason, the foreman only looked at
+    `done` tasks, and the order stayed at `new_created_tasks` for good.
+    """
+
+    reason = 'RRset test.ch. IN TXT: Conflicts with pre-existing RRset'
+
+    def daemon(self, cls, docs):
+        self.couch = FakeCouch(docs)
+        daemon = object.__new__(cls)
+        daemon.logger = logging.getLogger('desk.test')
+        daemon.db = client(self.couch.handler)
+        daemon.db_design = CouchDBClient.db_design(
+            'http://cdb:5984', db_name='desk_drawer',
+            transport=httpx.MockTransport(self.couch.handler),
+        )
+        self.addCleanup(daemon.db.close)
+        self.addCleanup(daemon.db_design.close)
+        return daemon
+
+    def order(self, **extra):
+        return {
+            '_id': 'order-1', 'type': 'order', 'state': 'new_created_tasks',
+            'providers': {'ns1': ['domain-test-ch'], 'ns2': ['domain-test-ch']},
+            **extra,
+        }
+
+    def task(self, provider, state, **extra):
+        return {
+            '_id': f'task-{provider}', 'type': 'task', 'state': state,
+            'order_id': 'order-1', 'provider': provider,
+            'docs': ['domain-test-ch'], **extra,
+        }
+
+    def domain(self):
+        return {
+            '_id': 'domain-test-ch', '_rev': '2-b', 'type': 'domain',
+            'state': 'changed', 'domain': 'test.ch',
+        }
+
+    def test_the_worker_stores_the_reason_on_the_task(self):
+        """The backend's own words, without the URL and status around them."""
+        worker = self.daemon(Worker, [self.task('ns1', 'new'), self.domain()])
+
+        def rejected(doc):
+            request = httpx.Request('PATCH', 'http://ns1:8081/zones/test.ch.')
+            raise httpx.HTTPStatusError(
+                '422 for PATCH ...', request=request,
+                response=httpx.Response(
+                    422, request=request, json={'error': self.reason}
+                ),
+            )
+
+        worker._do_task = rejected
+        worker._run_tasks(task_id='task-ns1', docs=['domain-test-ch'])
+        task = self.couch.docs['task-ns1']
+        self.assertEqual(task['state'], 'error')
+        self.assertEqual(
+            task['text'], f'test.ch (domain-test-ch): {self.reason}'
+        )
+
+    def test_an_error_without_a_reason_keeps_its_message(self):
+        worker = self.daemon(Worker, [self.task('ns1', 'new'), self.domain()])
+
+        def unreachable(doc):
+            raise httpx.ConnectError('connection refused')
+
+        worker._do_task = unreachable
+        worker._run_tasks(task_id='task-ns1', docs=['domain-test-ch'])
+        self.assertEqual(
+            self.couch.docs['task-ns1']['text'],
+            'test.ch (domain-test-ch): connection refused',
+        )
+
+    def test_any_exception_fails_the_task_not_the_worker(self):
+        """A $ip_ variable the map no longer has raised KeyError, which was
+        not caught: it escaped through the _changes queue and the worker
+        stopped processing anything."""
+        worker = self.daemon(Worker, [self.task('ns1', 'new'), self.domain()])
+
+        def unknown_variable(doc):
+            raise ValueError('unknown variable $ip_tokyo')
+
+        worker._do_task = unknown_variable
+        worker._run_tasks(task_id='task-ns1', docs=['domain-test-ch'])
+        task = self.couch.docs['task-ns1']
+        self.assertEqual(task['state'], 'error')
+        self.assertEqual(
+            task['text'],
+            'test.ch (domain-test-ch): '
+            'ValueError: unknown variable $ip_tokyo',
+        )
+
+    def test_a_successful_task_is_done_and_has_no_text(self):
+        worker = self.daemon(Worker, [self.task('ns1', 'new'), self.domain()])
+        worker._do_task = lambda doc: True
+        worker._run_tasks(task_id='task-ns1', docs=['domain-test-ch'])
+        task = self.couch.docs['task-ns1']
+        self.assertEqual(task['state'], 'done')
+        self.assertNotIn('text', task)
+
+    def test_the_foreman_waits_for_every_provider(self):
+        failed = self.task('ns1', 'error', text=self.reason)
+        foreman = self.daemon(Foreman, [self.order(), failed, self.domain()])
+        foreman._update_order([{'doc': failed}])
+        self.assertEqual(self.couch.docs['task-ns1']['state'], 'error_checked')
+        self.assertEqual(
+            self.couch.docs['order-1']['state'], 'new_created_tasks'
+        )
+
+    def test_a_failed_task_turns_the_order_into_an_error(self):
+        """One nameserver refused, the other applied: the text names both."""
+        failed = self.task('ns1', 'error', text=self.reason)
+        done = self.task('ns2', 'done')
+        foreman = self.daemon(
+            Foreman, [self.order(), failed, done, self.domain()]
+        )
+        foreman._update_order([{'doc': failed}])
+        foreman._update_order([{'doc': done}])
+        order = self.couch.docs['order-1']
+        self.assertEqual(order['state'], 'error')
+        self.assertEqual(order['text'].splitlines()[:2], [
+            f'ns1: failed: {self.reason}',
+            'ns2: applied',
+        ])
+        # the document is not marked active, the next order sends it again
+        self.assertEqual(self.couch.design_puts, [])
+        self.assertEqual(self.couch.docs['domain-test-ch']['state'], 'changed')
+
+    def test_an_order_with_only_done_tasks_still_completes(self):
+        done1, done2 = self.task('ns1', 'done'), self.task('ns2', 'done')
+        foreman = self.daemon(
+            Foreman, [self.order(), done1, done2, self.domain()]
+        )
+        foreman._update_order([{'doc': done1}])
+        foreman._update_order([{'doc': done2}])
+        order = self.couch.docs['order-1']
+        self.assertEqual(order['state'], 'done')
+        self.assertNotIn('text', order)
+        self.assertIn(
+            '_design/desk_drawer/_update/set-state/domain-test-ch',
+            self.couch.design_puts,
+        )
 
 
 class DnsBaseLookupMapTestCase(unittest.TestCase):
