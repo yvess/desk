@@ -285,6 +285,8 @@ class PowerdnsApiStub:
         self.refuse = None
         # what a GET of any zone answers
         self.rrsets = []
+        # every zone is signed, with one key
+        self.signed = False
 
     def handler(self, request):
         body = json.loads(request.content) if request.content else None
@@ -292,9 +294,15 @@ class PowerdnsApiStub:
         if self.refuse and request.method in ('POST', 'PATCH'):
             return httpx.Response(422, json={'error': self.refuse})
         if request.method == 'GET' and request.url.path.endswith('/zones'):
-            return httpx.Response(
-                200, json=[{'name': name} for name in self.zones]
-            )
+            return httpx.Response(200, json=[
+                {'name': name, 'dnssec': self.signed} for name in self.zones
+            ])
+        if request.method == 'GET' and '/cryptokeys' in request.url.path:
+            key = {'id': 1, 'dnskey': '257 3 13 abc',
+                   'ds': ['36924 13 2 abc'],
+                   'privatekey': 'the-private-key'}
+            listing = request.url.path.endswith('/cryptokeys')
+            return httpx.Response(200, json=[key] if listing else key)
         if request.method == 'GET':
             return httpx.Response(200, json={'rrsets': self.rrsets})
         if request.method == 'POST':
@@ -490,7 +498,8 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
 
     CAA = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'letsencrypt.org'}
 
-    def run_command(self, write=False, doc_caa=None, zones=('test.ch.',)):
+    def run_command(self, write=False, doc_caa=None, zones=('test.ch.',),
+                    signed=False):
         doc = {'_id': 'domain-test-ch', '_rev': '3-c', 'type': 'domain',
                'domain': 'test.ch', 'state': 'active'}
         if doc_caa is not None:
@@ -499,6 +508,7 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
             {'id': 'domain-test-ch', 'key': 'test.ch', 'doc': doc},
         ]})
         api = PowerdnsApiStub(zones=zones)
+        api.signed = signed
         api.rrsets = [
             {'name': 'test.ch.', 'type': 'A', 'ttl': 3600,
              'records': [{'content': '1.2.3.4'}]},
@@ -553,6 +563,69 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
         self.run_command(write=True, zones=())
 
         self.assertEqual(self.couch.written(), [])
+
+    def test_a_signed_zone_gets_dnssec_and_a_key_document(self):
+        self.run_command(write=True, doc_caa=[self.CAA], signed=True)
+
+        by_id = {doc['_id']: doc for doc in self.couch.written()}
+        self.assertTrue(by_id['domain-test-ch']['is_dnssec'])
+        self.assertEqual(
+            by_id['domain-test-ch']['dnssec_ds'], ['36924 13 2 abc']
+        )
+        key = by_id['dnsseckey-test.ch']
+        self.assertEqual(key['privatekey'], 'the-private-key')
+        self.assertEqual(key['ds'], ['36924 13 2 abc'])
+
+    def test_the_private_key_is_never_printed(self):
+        self.run_command(signed=True)
+
+        self.assertEqual(self.couch.written(), [])
+        self.assertIn('test.ch: DNSSEC key, DS 36924 13 2 abc',
+                      self.output.getvalue())
+        self.assertNotIn('the-private-key', self.output.getvalue())
+
+
+class PowerdnsRebuildDnssecTestCase(unittest.TestCase):
+    def test_a_rebuild_gives_a_signed_domain_its_key(self):
+        """A new or emptied nameserver gets the key back from CouchDB."""
+        MergedDoc.cache = {}
+        couch = CouchStub(
+            views={'domain_by_name': [{
+                'id': 'domain-test-ch', 'key': 'test.ch',
+                'doc': {
+                    '_id': 'domain-test-ch', 'type': 'domain',
+                    'domain': 'test.ch', 'is_dnssec': True,
+                    'nameservers': ['ns1.test.ch'],
+                    'soa_primary': 'ns1.test.ch',
+                    'soa_hostmaster': 'hostmaster@test.ch',
+                    'soa_refresh': 3600, 'soa_retry': 3600,
+                    'soa_expire': 3600, 'soa_default_ttl': 3600,
+                },
+            }]},
+            docs={'dnsseckey-test.ch': {
+                '_id': 'dnsseckey-test.ch', 'dnskey': '257 3 13 stored',
+                'privatekey': 'stored-private-key',
+            }},
+        )
+        api = PowerdnsApiStub()
+        command = PowerdnsRebuildCommand()
+        command.set_settings(settings(
+            powerdns_api_url='http://ns1:8081', powerdns_api_key='devkey',
+            target='test.ch', only_delete=False,
+        ))
+        command.db.close()
+        command.db = couch.client()
+        self.addCleanup(command.db.close)
+        command.pdns = api.backend(command.settings)
+        self.addCleanup(command.pdns.api.close)
+        command._rebuild('test.ch')
+
+        imported = [
+            body for body in api.sent('POST') if 'content' in body
+        ]
+        self.assertEqual(
+            [body['content'] for body in imported], ['stored-private-key']
+        )
 
 
 class QueryServicesTestCase(unittest.TestCase):
@@ -616,6 +689,7 @@ class StubValidator:
     built = []
     valid = {}
     mismatches = []
+    notes = []
 
     def __init__(self, doc, lookup=None, lookup_map=None, unreachable=None):
         self.doc = doc

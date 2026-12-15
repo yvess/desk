@@ -318,6 +318,107 @@ class FailedTaskTestCase(unittest.TestCase):
         )
 
 
+class DnssecSettleTestCase(unittest.TestCase):
+    """When an order is done the foreman shows the DS on the domain document,
+    or removes the key document of a domain that is no longer signed."""
+
+    KEY = {'_id': 'dnsseckey-test.ch', '_rev': '1-k', 'type': 'dnssec_key',
+           'ds': ['1 13 2 abc'], 'privatekey': 'private'}
+
+    def settle(self, domain, next_state='active', key=True):
+        self.requests = []
+        docs = {'dnsseckey-test.ch': self.KEY} if key else {}
+
+        def handler(request):
+            doc_id = request.url.path.removeprefix('/desk_drawer/')
+            self.requests.append((request.method, doc_id, request))
+            if request.method == 'GET' and doc_id not in docs:
+                return httpx.Response(404, json={'error': 'not_found'})
+            if request.method == 'GET':
+                return httpx.Response(200, json=docs[doc_id])
+            return httpx.Response(200, json={'ok': True})
+
+        foreman = object.__new__(Foreman)
+        foreman.db = client(handler)
+        self.addCleanup(foreman.db.close)
+        doc = AttributeDict({
+            '_id': 'domain-test-ch', 'type': 'domain', 'domain': 'test.ch',
+            **domain,
+        })
+        foreman._settle_dnssec(doc, next_state)
+
+    def written(self, method):
+        return [
+            (doc_id, decode_json(request.content) if request.content else None)
+            for verb, doc_id, request in self.requests if verb == method
+        ]
+
+    def test_the_ds_of_a_signed_domain_is_put_on_its_document(self):
+        self.settle({'is_dnssec': True})
+
+        (doc_id, doc), = self.written('PUT')
+        self.assertEqual(doc_id, 'domain-test-ch')
+        self.assertEqual(doc['dnssec_ds'], ['1 13 2 abc'])
+        self.assertNotIn('privatekey', doc)
+        self.assertEqual(self.written('DELETE'), [])
+
+    def test_a_document_that_already_shows_it_is_not_written(self):
+        self.settle({'is_dnssec': True, 'dnssec_ds': ['1 13 2 abc']})
+
+        self.assertEqual(self.written('PUT'), [])
+
+    def test_switched_off_deletes_the_key_document_and_the_ds(self):
+        self.settle({'is_dnssec': False, 'dnssec_ds': ['1 13 2 abc']})
+
+        self.assertEqual(
+            [doc_id for doc_id, _ in self.written('DELETE')],
+            ['dnsseckey-test.ch'],
+        )
+        (_, doc), = self.written('PUT')
+        self.assertNotIn('dnssec_ds', doc)
+
+    def test_a_deleted_domain_loses_its_key_document(self):
+        self.settle({'is_dnssec': True}, next_state='deleted')
+
+        self.assertEqual(len(self.written('DELETE')), 1)
+
+    def test_a_document_without_the_field_is_left_alone(self):
+        """Dropped by a writer that does not know it: nothing was asked."""
+        self.settle({'dnssec_ds': ['1 13 2 abc']})
+
+        self.assertEqual(self.requests, [])
+
+
+class UpdaterDnssecTestCase(unittest.TestCase):
+    """The updater hands the backend the database for the key."""
+
+    def run_task(self, state):
+        service = RecorderService()
+        service.synced = []
+        service.sync_dnssec = service.synced.append
+        service.set_diff = lambda diff: None
+        service.structure = []
+        doc = AttributeDict({
+            '_id': 'domain-test-ch', 'type': 'domain', 'state': state,
+            'domain': 'test.ch',
+        })
+        with client(lambda request: httpx.Response(
+            200, json={'_id': 'map-ips', 'map': {}}
+        )) as db:
+            updater = Updater(db, doc, service)
+            updater.do_task()
+            return service.synced, db
+
+    def test_a_changed_domain_has_its_key_synchronised(self):
+        synced, db = self.run_task('changed')
+        self.assertEqual(synced, [db])
+
+    def test_a_deleted_domain_has_not(self):
+        """The zone is gone, and its keys with it."""
+        synced, _ = self.run_task('delete')
+        self.assertEqual(synced, [])
+
+
 class DnsBaseLookupMapTestCase(unittest.TestCase):
     def test_a_backend_starts_with_an_empty_lookup_map(self):
         # a $ip_ value then fails with KeyError naming it, not AttributeError

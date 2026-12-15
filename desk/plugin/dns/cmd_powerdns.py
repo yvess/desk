@@ -2,7 +2,9 @@ import httpx
 
 from desk.command import SettingsCommand, SettingsCommandDb
 from desk.utils import AttributeDict, get_map_doc
-from desk.plugin.dns.dnsbase import DnsValidator, caa_item, from_fqdn
+from desk.plugin.dns.dnsbase import (
+    DnsValidator, caa_item, dnssec_key_id, from_fqdn
+)
 from desk.utils import encode_json
 from desk.plugin.dns.powerdns import Powerdns
 from desk.plugin.base import MergedDoc
@@ -80,6 +82,8 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
         # create() syncs an existing zone rather than recreating it, so the
         # SOA serial keeps climbing instead of restarting
         self.pdns.create()
+        # a rebuilt or new nameserver gets a signed domain's key back
+        self.pdns.sync_dnssec(self.db)
 
     def _delete_all(self):
         zones = self.pdns.get_domains()
@@ -144,6 +148,12 @@ class PowerdnsImportCommand(SettingsCommandDb):
     CAA records were added with pdnsutil before desk knew the type. Now that
     the worker manages CAA, a record the document does not list is deleted on
     the next rebuild of the zone, so the documents have to learn them first.
+
+    Zones signed with `pdnsutil secure-zone` are taken over too: the domain
+    document gets `is_dnssec` and the key is stored in its key document, so the
+    worker keeps the key (and with it the DS at the registrar) instead of
+    making a new one.
+
     Run once where the PowerDNS API is, in the dns container of one
     nameserver.
     """
@@ -151,11 +161,11 @@ class PowerdnsImportCommand(SettingsCommandDb):
     def setup_parser(self, subparsers, config_parser):
         import_parser = subparsers.add_parser(
             'dns-import-powerdns',
-            help="""copy hand-made CAA records from PowerDNS into the
-                 domain documents""",
-            description="""Reads the CAA records of every zone that has a
-            domain document and reports where the document differs. Changes
-            nothing unless --write is given."""
+            help="""copy hand-made CAA records and DNSSEC keys from
+                 PowerDNS into CouchDB""",
+            description="""Reads the CAA records and the DNSSEC key of every
+            zone that has a domain document and reports where CouchDB
+            differs. Changes nothing unless --write is given."""
         )
         import_parser.add_argument(
             *config_parser['args'], **config_parser['kwargs']
@@ -179,9 +189,34 @@ class PowerdnsImportCommand(SettingsCommandDb):
         ]
         return sorted(items, key=lambda item: (item['name'], item['tag']))
 
+    def _import_key(self, pdns, domain):
+        """Store a signed zone's key, unless its key document is there.
+
+        Returns the key's DS records, which go onto the domain document.
+        """
+        keys_url = f'/zones/{domain}./cryptokeys'
+        keys = pdns._request('GET', keys_url).json()
+        key = pdns._request('GET', f"{keys_url}/{keys[0]['id']}").json()
+        key_id = dnssec_key_id(domain)
+        if self.db.head(key_id).status_code == 404:
+            # the private key is not printed
+            print(f"{domain}: DNSSEC key, DS {key['ds'][0]}")
+            if self.settings.write:
+                self.db.put(key_id, json={
+                    '_id': key_id, 'type': 'dnssec_key', 'domain': domain,
+                    'dnskey': key['dnskey'], 'ds': key['ds'],
+                    'privatekey': key['privatekey'],
+                }).raise_for_status()
+        return key['ds']
+
     def run(self):
         changed = 0
         with Powerdns(self.settings) as pdns:
+            signed = {
+                zone['name'].rstrip('.')
+                for zone in pdns._request('GET', '/zones').json()
+                if zone.get('dnssec')
+            }
             zones = set(pdns.get_domains())
             for row in self.db.view("domain_by_name", include_docs=True):
                 # the document as stored, not merged with its template: this
@@ -191,18 +226,30 @@ class PowerdnsImportCommand(SettingsCommandDb):
                 if domain not in zones:
                     continue
                 items = self._caa_in_zone(pdns, domain)
-                if items == doc.get('caa', []):
+                differs = False
+                if items != doc.get('caa', []):
+                    differs = True
+                    for item in items:
+                        print(
+                            f"{domain}: CAA {item['name']} {item['flag']} "
+                            f"{item['tag']} {item['value']}"
+                        )
+                    if not items:
+                        print(
+                            f"{domain}: document lists CAA, PowerDNS has none"
+                        )
+                    doc['caa'] = items
+                if domain in signed:
+                    ds = self._import_key(pdns, domain)
+                    if not doc.get('is_dnssec') or doc.get('dnssec_ds') != ds:
+                        differs = True
+                        print(f"{domain}: signed, document gets is_dnssec")
+                        doc['is_dnssec'] = True
+                        doc['dnssec_ds'] = ds
+                if not differs:
                     continue
                 changed += 1
-                for item in items:
-                    print(
-                        f"{domain}: CAA {item['name']} {item['flag']} "
-                        f"{item['tag']} {item['value']}"
-                    )
-                if not items:
-                    print(f"{domain}: document lists CAA, PowerDNS has none")
                 if self.settings.write:
-                    doc['caa'] = items
                     self.db.put(
                         url=doc['_id'], content=encode_json(doc)
                     ).raise_for_status()
@@ -272,6 +319,8 @@ class DnsCheckCommand(SettingsCommandDb):
             print(f"{'ok  ' if valid else 'FAIL'} {domain}")
             for mismatch in validator.mismatches:
                 print(f"     {mismatch}")
+            for note in validator.notes:
+                print(f"     note: {note}")
             if not valid:
                 failed.append(domain)
         print(f"{len(domains) - len(failed)}/{len(domains)} zones match")

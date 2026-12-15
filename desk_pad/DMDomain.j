@@ -124,6 +124,10 @@
     COItemsParent txt      @accessors(readonly);
     COItemsParent srv      @accessors(readonly);
     COItemsParent caa      @accessors(readonly);
+    // DNSSEC: the switch, and the DS records the foreman copies here once
+    // both nameservers sign (read-only in the pad, for the registrar)
+    BOOL isDnssec          @accessors;
+    COItemsParent dnssecDs @accessors;
 }
 
 - (CPString)nameIdentifierString
@@ -254,8 +258,30 @@
             json[couchKeys[i]] = cappuccinoValues[i];
         }
     }
+    // Always written, also when off: the worker reads a missing field as
+    // "leave the zone as it is", and only an explicit false stops signing.
+    json['is_dnssec'] = isDnssec ? true : false;
+    if (dnssecDs && [[dnssecDs items] count] > 0)
+    {
+        json['dnssec_ds'] = [dnssecDs items];
+    }
     json['type'] = [[self class] underscoreName];
     return json;
+}
+
+// The DS records for the registrar, one line each; the SHA-256 one (digest
+// type 2) is the one registrars ask for.
+- (CPString)dnssecDsText
+{
+    if (!dnssecDs || [[dnssecDs items] count] == 0)
+    {
+        return isDnssec ? @"DS: after the next order" : @"";
+    }
+    return [dnssecDs items].map(function(ds) {
+        var parts = ds.split(" ");
+        return "tag " + parts[0] + ", algorithm " + parts[1] +
+               ", digest type " + parts[2] + "\n" + parts[3];
+    }).join("\n");
 }
 
 // What PowerDNS would refuse in this document, one line each; empty when it

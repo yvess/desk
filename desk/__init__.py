@@ -305,6 +305,9 @@ class Foreman(Worker):
                     if state == 'delete':
                         next_state = 'deleted'
 
+                    if doc.get('type') == 'domain':
+                        self._settle_dnssec(doc, next_state)
+
                     # update state
                     self.db_design.put(
                         url=f'_update/set-state/{doc_id}', params=dict(state=next_state)
@@ -324,6 +327,40 @@ class Foreman(Worker):
                         )
                 self.db.put(url=order_doc._id, content=encode_json(order_doc))
                 self.logger.info(f'order state: {order_doc.state}')
+
+    def _settle_dnssec(self, doc, next_state):
+        """After both nameservers are done: show the DS, or forget the key.
+
+        The workers store a signed domain's key in a document of its own.
+        Its DS records are public and have to be entered at the registrar by
+        hand, so they are copied onto the domain document, where the pad
+        shows them. A domain that is no longer signed, or gone, loses both.
+        Without a `is_dnssec` field nothing was asked for and nothing is done.
+        """
+        if doc.get('is_dnssec') is None and next_state != 'deleted':
+            return
+        key_id = dns.dnssec_key_id(doc.domain)
+        response = self.db.get(key_id)
+        if response.status_code == 404:
+            key_doc = None
+        else:
+            response.raise_for_status()
+            key_doc = response.json()
+        signed = bool(doc.get('is_dnssec')) and next_state != 'deleted'
+        ds = key_doc['ds'] if signed and key_doc else None
+
+        if key_doc and not signed:
+            self.db.delete(
+                key_id, params=dict(rev=key_doc['_rev'])
+            ).raise_for_status()
+        if doc.get('dnssec_ds') != ds:
+            if ds:
+                doc.dnssec_ds = ds
+            else:
+                del doc['dnssec_ds']
+            self.db.put(
+                url=doc._id, content=encode_json(doc)
+            ).raise_for_status()
 
     def run(self):
         queue_tasks_open = self._create_queue(

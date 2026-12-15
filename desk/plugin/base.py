@@ -154,4 +154,8 @@ class Updater(object):
         was_successfull = False
         if self.task:
             was_successfull = self.task()
+        # the key is in CouchDB, which only this side can reach
+        if (was_successfull and self.doc.state in ('new', 'changed')
+                and hasattr(self.service, 'sync_dnssec')):
+            self.service.sync_dnssec(self.db)
         return was_successfull

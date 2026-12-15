@@ -13,6 +13,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+import dns.dnssec
+import dns.name
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
@@ -232,6 +234,74 @@ class DnsValidatorTestCase(unittest.TestCase):
             "'0 issue \"letsencrypt.org\"', nameserver answers "
             "['0 issue \"other-ca.example\"']"
         ])
+
+    # a made-up key: 64 bytes of P-256 public key, base64
+    DNSKEY = ('257 3 13 AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAh'
+              'IiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QA==')
+
+    def signed(self, ns_keys, parent_ds, domain='test', **doc):
+        """A signed domain checked against its nameserver and its parent."""
+        doc = {'domain': domain, 'nameservers': ['ns1.localhost'],
+               'is_dnssec': True, **doc}
+        answers = {(domain, 'DNSKEY'): ns_keys} if ns_keys else {}
+        parent = StubResolver(
+            {(domain, 'DS'): parent_ds} if parent_ds else {}
+        )
+        validator = DnsValidator(
+            doc, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=StubResolver(answers), parent_resolver=parent,
+        )
+        self.ds = dns.dnssec.make_ds(
+            dns.name.from_text(domain),
+            dns.rdata.from_text('IN', 'DNSKEY', self.DNSKEY), 'SHA256',
+        ).to_text()
+        return validator
+
+    def test_a_signed_domain_with_its_key_and_ds_is_valid(self):
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+        validator.parent_resolver.answers = {('test', 'DS'): [self.ds]}
+
+        self.assertTrue(validator.do_check())
+        self.assertEqual(validator.notes, [])
+
+    def test_a_signed_domain_the_nameserver_does_not_sign(self):
+        validator = self.signed([], None)
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            'ns1.localhost DNSSEC: document has is_dnssec, nameserver answers '
+            'no DNSKEY'
+        ])
+
+    def test_a_nameserver_signing_with_another_key(self):
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = ['1 13 2 ' + '00' * 32]
+        validator.parent_resolver.answers = {
+            ('test', 'DS'): ['1 13 2 ' + '00' * 32]
+        }
+
+        self.assertFalse(validator.do_check())
+        self.assertIn('another key', validator.mismatches[0])
+
+    def test_no_ds_at_the_parent_is_a_note_not_a_failure(self):
+        """The zone is signed, resolvers just do not validate it yet."""
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+
+        self.assertTrue(validator.do_check())
+        self.assertIn('no DS at the parent zone', validator.notes[0])
+
+    def test_a_ds_of_another_key_at_the_parent_fails(self):
+        """Validating resolvers refuse the whole domain then."""
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+        validator.parent_resolver.answers = {
+            ('test', 'DS'): ['1 13 2 ' + '00' * 32]
+        }
+
+        self.assertFalse(validator.do_check())
+        self.assertIn('DS at the parent zone', validator.mismatches[0])
 
     def test_a_nameserver_that_does_not_answer_is_reported_once(self):
         """A timeout used to end the whole run with a traceback."""
@@ -1172,6 +1242,181 @@ class PowerdnsExportTest(unittest.TestCase):
         self.assertEqual(
             self.records()['txt'], [('@', 'p=abcdef.'), ('@', 'v=spf1 -all.')]
         )
+
+
+class KeyApiStub:
+    """The cryptokeys part of the PowerDNS API, with keys it remembers.
+
+    A created key is numbered; an imported one comes back with the DNSKEY
+    its private key stands for (here: the text after `private-`).
+    """
+
+    def __init__(self, keys=()):
+        self.keys = [dict(key) for key in keys]
+        self.requests = []
+        self.next_id = 10
+
+    def handler(self, request):
+        body = json.loads(request.content) if request.content else None
+        path = request.url.path
+        self.requests.append((request.method, path.split('/zones/')[1], body))
+        if path.endswith('/rectify'):
+            return httpx.Response(200, json={'result': 'Rectified'})
+        if request.method == 'GET' and path.endswith('/cryptokeys'):
+            return httpx.Response(200, json=[
+                {k: v for k, v in key.items() if k != 'privatekey'}
+                for key in self.keys
+            ])
+        if request.method == 'GET':
+            key_id = int(path.rsplit('/', 1)[1])
+            return httpx.Response(
+                200, json=next(k for k in self.keys if k['id'] == key_id)
+            )
+        if request.method == 'POST':
+            name = body['content'][len('private-'):] if 'content' in body \
+                else f'made{self.next_id}'
+            key = key_fixture(name, key_id=self.next_id)
+            self.next_id += 1
+            self.keys.append(key)
+            return httpx.Response(201, json=key)
+        key_id = int(path.rsplit('/', 1)[1])
+        self.keys = [k for k in self.keys if k['id'] != key_id]
+        return httpx.Response(204)
+
+    def calls(self, method):
+        return [path for verb, path, _ in self.requests if verb == method]
+
+
+def key_fixture(name, key_id=1):
+    return {
+        'id': key_id, 'dnskey': f'257 3 13 {name}', 'ds': [f'1 13 2 {name}'],
+        'privatekey': f'private-{name}',
+    }
+
+
+class KeyCouch:
+    """The key document's home: GET, PUT (409 when told to) and nothing else."""
+
+    def __init__(self, key_doc=None, taken_by=None):
+        self.key_doc = key_doc
+        # what another nameserver stores between this one's GET and PUT
+        self.taken_by = taken_by
+        self.puts = []
+
+    def handler(self, request):
+        if request.method == 'PUT':
+            self.puts.append(json.loads(request.content))
+            if self.taken_by:
+                self.key_doc, self.taken_by = self.taken_by, None
+                return httpx.Response(409, json={'error': 'conflict'})
+            self.key_doc = self.puts[-1]
+            return httpx.Response(201, json={'ok': True})
+        if self.key_doc is None:
+            return httpx.Response(404, json={'error': 'not_found'})
+        return httpx.Response(200, json=self.key_doc)
+
+
+class PowerdnsDnssecTest(unittest.TestCase):
+    """Both nameservers sign with one key, which lives in CouchDB."""
+
+    def sync(self, dnssec, keys=(), key_doc=None, taken_by=None):
+        self.api = KeyApiStub(keys)
+        self.couch = KeyCouch(key_doc, taken_by)
+        db = CouchDBClient.db(
+            'http://cdb:5984', db_name='desk_drawer',
+            transport=httpx.MockTransport(self.couch.handler),
+        )
+        self.addCleanup(db.close)
+        pdns = Powerdns(
+            ObjectDict(
+                powerdns_api_url='http://ns1:8081', powerdns_api_key='devkey'
+            ),
+            transport=httpx.MockTransport(self.api.handler),
+        )
+        doc = {'domain': 'test.ch'}
+        if dnssec is not None:
+            doc['is_dnssec'] = dnssec
+        pdns.set_docs(doc)
+        with pdns:
+            pdns.sync_dnssec(db)
+
+    def dnskeys(self):
+        return [key['dnskey'] for key in self.api.keys]
+
+    def test_the_first_nameserver_makes_the_key_and_stores_it(self):
+        self.sync(dnssec=True)
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 made10'])
+        stored, = self.couch.puts
+        self.assertEqual(stored['_id'], 'dnsseckey-test.ch')
+        self.assertEqual(stored['privatekey'], 'private-made10')
+        self.assertEqual(stored['ds'], ['1 13 2 made10'])
+        self.assertIn('test.ch./rectify', self.api.calls('PUT'))
+
+    def test_the_second_nameserver_imports_the_stored_key(self):
+        self.sync(dnssec=True, key_doc=key_fixture('stored'))
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+        self.assertEqual(self.couch.puts, [])
+
+    def test_losing_the_race_drops_the_own_key_for_the_stored_one(self):
+        """Both workers start at once; CouchDB lets one PUT through."""
+        self.sync(dnssec=True, taken_by=key_fixture('other'))
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 other'])
+
+    def test_a_zone_signed_by_hand_keeps_its_key(self):
+        """A new key would make the DS at the registrar wrong."""
+        self.sync(dnssec=True, keys=[key_fixture('byhand')])
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 byhand'])
+        self.assertEqual(self.api.calls('POST'), [])
+        self.assertEqual(self.couch.puts[0]['privatekey'], 'private-byhand')
+
+    def test_a_zone_already_in_step_is_left_alone(self):
+        self.sync(
+            dnssec=True, keys=[key_fixture('same')],
+            key_doc=key_fixture('same'),
+        )
+
+        self.assertEqual(self.api.calls('POST'), [])
+        self.assertEqual(self.api.calls('DELETE'), [])
+
+    def test_a_wrong_key_is_replaced_by_the_stored_one(self):
+        self.sync(
+            dnssec=True, keys=[key_fixture('wrong')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+
+    def test_switched_off_removes_the_key_desk_stored(self):
+        self.sync(
+            dnssec=False, keys=[key_fixture('stored')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.api.keys, [])
+
+    def test_a_key_made_by_hand_is_not_removed(self):
+        """No key document: desk did not sign this zone. An installation that
+        has not run dns-import-powerdns yet must not lose its keys."""
+        self.sync(dnssec=False, keys=[key_fixture('byhand')])
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 byhand'])
+        self.assertEqual(self.api.calls('DELETE'), [])
+
+
+    def test_without_the_field_a_signed_zone_is_left_alone(self):
+        """An older pad drops fields it does not know. Losing `is_dnssec` that
+        way must not unsign a zone whose DS is at the registrar."""
+        self.sync(
+            dnssec=None, keys=[key_fixture('stored')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+        self.assertEqual(self.api.requests, [])
 
 
 class WorkerBackendFailureTest(unittest.TestCase):

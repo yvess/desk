@@ -1,7 +1,9 @@
 import abc
 import re
 from socket import gethostbyname
+import dns.dnssec
 import dns.exception
+import dns.name
 import dns.resolver
 
 # one or more "quoted strings", the way a TXT record is written in a zone file
@@ -19,7 +21,7 @@ class DnsValidator(object):
     map_doc_id = 'map-ips'
 
     def __init__(self, doc, lookup=None, resolver=None, lookup_map=None,
-                 unreachable=None):
+                 unreachable=None, parent_resolver=None):
         self.doc = doc
         self.domain = doc['domain']
         self.resolver = resolver or dns.resolver.Resolver()
@@ -33,6 +35,11 @@ class DnsValidator(object):
         self.valid = []
         # one line per record that does not match, for dns-check to print
         self.mismatches = []
+        # worth saying, but not a failed check
+        self.notes = []
+        # asks the world, not the zone's own nameservers: for the DS at the
+        # parent zone. Made on first use, only signed domains need it.
+        self.parent_resolver = parent_resolver
 
     def _setup_resolver(self, ns):
         self.nameserver = ns
@@ -133,6 +140,75 @@ class DnsValidator(object):
                     f"{expected!r}, nameserver answers {answers or 'nothing'}"
                 )
 
+    def _signing_keys(self, resolver):
+        """The DS (SHA-256) of every key-signing DNSKEY the resolver gets."""
+        try:
+            response = resolver.resolve(self.domain, 'DNSKEY')
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN,
+                dns.resolver.NoNameservers):
+            return set()
+        name = dns.name.from_text(self.domain)
+        return {
+            dns.dnssec.make_ds(name, key, 'SHA256').to_text()
+            for key in response if key.flags & 1
+        }
+
+    def _document_ds(self):
+        return {
+            ds.lower() for ds in self.doc.get('dnssec_ds', [])
+            if ds.split()[2] == '2'
+        }
+
+    def _validate_dnssec(self):
+        """A signed domain: this nameserver signs, with the stored key."""
+        if not self.doc.get('is_dnssec'):
+            return
+        served = self._signing_keys(self.resolver)
+        expected = self._document_ds()
+        if not served:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"{self.nameserver} DNSSEC: document has is_dnssec, "
+                f"nameserver answers no DNSKEY"
+            )
+        elif expected and not expected & served:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"{self.nameserver} DNSSEC: nameserver signs with another "
+                f"key than the document's DS {sorted(expected)}"
+            )
+
+    def _validate_parent_ds(self):
+        """Is the DS at the registry, and is it this key's?
+
+        No DS is not a failure -- the zone is signed, resolvers just do not
+        validate it yet. A DS of another key is one: validating resolvers
+        then refuse the whole domain.
+        """
+        expected = self._document_ds()
+        if not self.doc.get('is_dnssec') or not expected:
+            return
+        if self.parent_resolver is None:
+            self.parent_resolver = dns.resolver.Resolver()
+        try:
+            response = self.parent_resolver.resolve(self.domain, 'DS')
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            self.notes.append(
+                "DNSSEC: no DS at the parent zone, resolvers do not "
+                f"validate. To register: {sorted(expected)}"
+            )
+            return
+        except (dns.exception.DNSException, OSError) as error:
+            self.notes.append(f"DNSSEC: DS at the parent not checked ({error})")
+            return
+        at_parent = {ds.to_text().lower() for ds in response}
+        if not expected & at_parent:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"DNSSEC: the DS at the parent zone {sorted(at_parent)} is "
+                f"not this key's {sorted(expected)}"
+            )
+
     def _unreachable(self, ns, reason):
         self.unreachable.add(ns)
         self.valid.append(False)
@@ -147,6 +223,7 @@ class DnsValidator(object):
         for problem in document_problems(self.doc, self.lookup_map):
             self.valid.append(False)
             self.mismatches.append(f"document: {problem}")
+        self._validate_parent_ds()
         for ns in self.doc['nameservers']:
             if ns in self.unreachable:
                 self._unreachable(ns, 'see above')
@@ -166,11 +243,17 @@ class DnsValidator(object):
                 self._validate('TXT', 'content', q_key='name')
                 self._validate_srv()
                 self._validate_caa()
+                self._validate_dnssec()
             except dns.exception.Timeout:
                 self._unreachable(ns, 'timeout')
             except OSError as error:
                 self._unreachable(ns, error)
         return self._checked()
+
+
+def dnssec_key_id(domain):
+    """The document that holds a signed domain's key, for both nameservers."""
+    return f'dnsseckey-{domain}'
 
 
 def caa_content(item):
