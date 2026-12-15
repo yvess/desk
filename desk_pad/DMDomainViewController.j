@@ -5,6 +5,7 @@
 @import <AppKit/CPPopover.j>
 @import <CouchResource/COViewController.j>
 @import "DMDomain.j"
+@import "DMGrowl.j"
 @import "DMTemplate.j"
 @import "DMDomainRecordsOutlineController.j"
 
@@ -70,15 +71,11 @@
         var ds = [item registrarDs];
         if (ds && String(ds) != dsBefore[[item coId]])
         {
-            var message = [CPString stringWithFormat:@"domain: %@ \nkey tag: %@\n-> click to show the DS for the registrar", [item domain], ds[0]],
-                lifeTime = [growlCenter lifeDefaultTime];
-            // stays until it is clicked: a week, the timer has no "never"
-            [growlCenter setLifeDefaultTime:7 * 24 * 3600];
-            [growlCenter pushNotificationWithTitle:@"new DNSSEC key generated" message:message customIcon:TNGrowlIconInfo
+            var message = [CPString stringWithFormat:@"domain: %@ \nkey tag: %@\n-> click to show the DS for the registrar", [item domain], ds[0]];
+            [growlCenter pushStickyWithTitle:@"new DNSSEC key generated" message:message icon:TNGrowlIconInfo
                 target:self action:@selector(toast:showDsForId:) actionParameters:[item coId]];
-            [growlCenter setLifeDefaultTime:lifeTime];
             // green: the one toast that asks for something to be done
-            [[growlCenter._notifications lastObject] setBackgroundColor:[CPColor colorWithHexString:@"166534"]];
+            [[[[growlCenter view] subviews] lastObject] setBackgroundColor:[CPColor colorWithHexString:@"166534"]];
         }
     }];
 }
@@ -194,8 +191,8 @@
 }
 
 // The popover view for a CAA record. The other record types have theirs in
-// DomainView.cib; this one is built here so the cib does not have to be
-// regenerated. The outline controller fills each field by its placeholder.
+// DomainView.cib, this one is built here. The outline controller fills each
+// field by its placeholder.
 - (CPView)viewDomainCaa
 {
     var view = [[CPView alloc] initWithFrame:CGRectMake(0, 0, 330, 215)],
@@ -428,17 +425,28 @@
 }
 
 
+// A document as it is stored, nil when it cannot be loaded. nginx passes every
+// id below a known resource on to CouchDB, whatever the type.
+- (JSObject)documentWithId:(CPString)anId
+{
+    var request = [CPURLRequest requestJSONWithURL:@"/api/templates/" + anId],
+        response = [CPURLConnection sendSynchronousRequestCouch:request];
+    return response && response[0] == 200 ? JSON.parse(response[1]) : nil;
+}
+
 - (void)saveModel:(id)sender
 {
     var item = [self lastSelectedObject],
-        problems = [item problems];
+        template = [item templateId] ? [self documentWithId:[item templateId]] : nil,
+        ipMap = [self documentWithId:@"map-ips"],
+        problems = [item problemsWithTemplate:template ipMap:ipMap ? ipMap.map : nil];
 
-    // PowerDNS refuses these; the order would only fail later
+    // these are refused; the order would only fail later
     if ([problems count] > 0)
     {
         var message = [CPString stringWithFormat:@"domain: %@ \nnot saved\n\n%@",
             item.domain, problems.join("\n")];
-        [growlCenter pushNotificationWithTitle:@"error" message:message icon:TNGrowlIconError];
+        [growlCenter pushStickyErrorWithTitle:@"error" message:message];
         return;
     }
 

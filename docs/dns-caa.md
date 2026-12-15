@@ -28,10 +28,11 @@ Order matters. Do it in this order, once per installation:
    ./dworker dns-import-powerdns --write  # writes the documents
    ```
 
-   The first form prints one line per record it found,
+   The first form prints one line per record a document lacks,
    `example.ch: CAA @ 0 issue letsencrypt.org`, and how many documents
-   differ. The second writes those records into the `caa` list of each
-   document. PowerDNS is only read. Running it again reports `0 documents`.
+   differ. The second adds those records to the `caa` list of each document;
+   nothing is removed from a document. PowerDNS is only read. Running it again
+   reports `0 documents`.
 3. **Check** both nameservers against the documents:
 
    ```bash

@@ -1,4 +1,5 @@
 import abc
+import ipaddress
 import re
 from socket import gethostbyname
 import dns.dnssec
@@ -6,6 +7,7 @@ import dns.exception
 import dns.name
 import dns.resolver
 
+IP_ADDRESS = {4: ipaddress.IPv4Address, 6: ipaddress.IPv6Address}
 # one or more "quoted strings", the way a TXT record is written in a zone file
 QUOTED_STRINGS = re.compile(r'\s*"(?:[^"\\]|\\.)*"(?:\s+"(?:[^"\\]|\\.)*")*\s*')
 
@@ -202,7 +204,9 @@ class DnsValidator(object):
             self.notes.append(f"DNSSEC: DS at the parent not checked ({error})")
             return
         at_parent = {ds.to_text().lower() for ds in response}
-        if not expected & at_parent:
+        # the parent may hold another digest of the same key than SHA-256
+        ours = {ds.lower() for ds in self.doc['dnssec_ds']}
+        if not ours & at_parent:
             self.valid.append(False)
             self.mismatches.append(
                 f"DNSSEC: the DS at the parent zone {sorted(at_parent)} is "
@@ -259,7 +263,7 @@ def dnssec_key_id(domain):
 def caa_content(item):
     """A CAA record as PowerDNS and dnspython write it: 0 issue "ca.example"."""
     value = str(item['value']).replace('\\', '\\\\').replace('"', '\\"')
-    return f"{int(item['flag'])} {item['tag']} \"{value}\""
+    return f"{item['flag']} {item['tag']} \"{value}\""
 
 
 def caa_item(name, content):
@@ -319,51 +323,93 @@ def srv_fqdn(name, domain):
     return f'{name}.{domain}'
 
 
+def is_number(value, maximum):
+    try:
+        return 0 <= int(value) <= maximum
+    except (TypeError, ValueError):
+        return False
+
+
 def document_problems(doc, lookup_map=None):
-    """What PowerDNS would refuse in a domain document, one line each.
+    """What the worker or PowerDNS would refuse in a domain document, one line
+    each.
 
     A zone can answer every record of such a document and still be out of
     reach: the next change of the record type is rejected as a whole. Checked
-    here, without asking anyone, so `dns-check` names them beforehand.
+    here, without asking anyone, so `dns-check` names them beforehand. The pad
+    applies the same rules on save: `problems...` in desk_pad/DMDomain.j.
     """
     domain = doc['domain']
     lookup_map = lookup_map or {}
     problems = []
-    # (type, absolute name, value) for every record; a `$ip_` variable counts
-    # as the address it stands for, so it can double a literal one
+    # (type, absolute name, value, the numbers in front of the value)
     records = []
     for item in doc.get('a', []):
-        records.append(('A', to_fqdn(item['host'], domain), item['ip']))
+        records.append(('A', to_fqdn(item['host'], domain), item['ip'], {}))
     for item in doc.get('aaaa', []):
-        records.append(('AAAA', to_fqdn(item['host'], domain), item['ipv6']))
+        records.append(
+            ('AAAA', to_fqdn(item['host'], domain), item['ipv6'], {})
+        )
     for item in doc.get('cname', []):
-        records.append(('CNAME', to_fqdn(item['alias'], domain), item['host']))
+        records.append(
+            ('CNAME', to_fqdn(item['alias'], domain), item['host'], {})
+        )
     for item in doc.get('mx', []):
-        records.append(('MX', domain, item['host']))
+        records.append(
+            ('MX', domain, item['host'], {'priority': item.get('priority')})
+        )
     for item in doc.get('txt', []):
-        records.append(('TXT', to_fqdn(item['name'], domain), item['content']))
+        records.append((
+            'TXT', to_fqdn(item['name'], domain),
+            txt_plain(str(item['content'])), {}
+        ))
     for item in doc.get('srv', []):
-        records.append(
-            ('SRV', srv_fqdn(item['name'], domain), item['targethost'])
-        )
+        records.append((
+            'SRV', srv_fqdn(item['name'], domain), item['targethost'],
+            {key: item.get(key) for key in ('priority', 'weight', 'port')}
+        ))
     for item in doc.get('caa', []):
-        records.append(
-            ('CAA', to_fqdn(item['name'], domain), caa_content(item))
-        )
+        records.append((
+            'CAA', to_fqdn(item['name'], domain),
+            f"{item['tag']} \"{item['value']}\"", {'flag': item.get('flag')}
+        ))
 
     seen = set()
-    for rtype, name, value in records:
-        value = str(lookup_map.get(value, value))
+    for rtype, name, value, numbers in records:
+        value = str(value)
         if ' ' in name or (rtype not in ('TXT', 'CAA') and ' ' in value):
             problems.append(f"{rtype} {name}: a space in the name or value")
         if name != domain and not name.endswith(f'.{domain}'):
             problems.append(f"{rtype} {name}: name is outside the zone")
-        if (rtype, name, value) in seen:
-            problems.append(f"{rtype} {name}: {value!r} is there twice")
-        seen.add((rtype, name, value))
+        if rtype in ('A', 'AAAA'):
+            # a variable counts as the address it stands for, so it can
+            # double a literal one
+            address = lookup_map.get(value, value)
+            version = 4 if rtype == 'A' else 6
+            try:
+                value = str(IP_ADDRESS[version](address))
+            except ValueError:
+                problems.append(
+                    f"{rtype} {name}: unknown variable {value}"
+                    if address.startswith('$ip_') else
+                    f"{rtype} {name}: {address!r} is not an IPv{version}"
+                    " address"
+                )
+        elif rtype in ('MX', 'SRV', 'CNAME'):
+            # the worker writes the host absolute, with or without the dot
+            value = value.rstrip('.')
+        for key, number in numbers.items():
+            if not is_number(number, 255 if key == 'flag' else 65535):
+                problems.append(
+                    f"{rtype} {name}: {key} {number!r} is not a valid number"
+                )
+        content = ' '.join([*map(str, numbers.values()), value])
+        if (rtype, name, content) in seen:
+            problems.append(f"{rtype} {name}: {content!r} is there twice")
+        seen.add((rtype, name, content))
 
     types_at = {}
-    for rtype, name, value in records:
+    for rtype, name, *_ in records:
         types_at.setdefault(name, []).append(rtype)
     for name, types in types_at.items():
         if 'CNAME' not in types:

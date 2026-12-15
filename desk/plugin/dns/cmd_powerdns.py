@@ -1,11 +1,10 @@
 import httpx
 
 from desk.command import SettingsCommand, SettingsCommandDb
-from desk.utils import AttributeDict, get_map_doc
+from desk.utils import AttributeDict, encode_json, get_map_doc
 from desk.plugin.dns.dnsbase import (
-    DnsValidator, caa_item, dnssec_key_id, from_fqdn
+    DnsValidator, caa_content, caa_item, dnssec_key_id, from_fqdn, to_fqdn
 )
-from desk.utils import encode_json
 from desk.plugin.dns.powerdns import Powerdns
 from desk.plugin.base import MergedDoc
 
@@ -89,8 +88,8 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
         zones = self.pdns.get_domains()
         print(
             f"Delete all {len(zones)} zones from PowerDNS? Everything that is"
-            " only in PowerDNS goes with them: DNSSEC keys, and records of"
-            " types desk does not manage (CAA)."
+            " only in PowerDNS goes with them: DNSSEC keys desk does not have,"
+            " records no document lists, and types desk does not manage."
         )
         if input("yes/no: ").lower() != 'yes':
             return
@@ -103,7 +102,8 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
         print(
             f"Rebuild all {len(domains)} domains? Each zone is patched in"
             " place: DNSSEC keys and records of types desk does not manage"
-            " (CAA) stay."
+            " stay. Other records the document does not list are deleted, CAA"
+            " included."
         )
         if input("yes/no: ").lower() != 'yes':
             return
@@ -189,16 +189,21 @@ class PowerdnsImportCommand(SettingsCommandDb):
         ]
         return sorted(items, key=lambda item: (item['name'], item['tag']))
 
-    def _import_key(self, pdns, domain):
+    def _import_key(self, pdns, doc):
         """Store a signed zone's key, unless its key document is there.
 
-        Returns the key's public part, which goes onto the domain document.
+        Returns the stored key's public part, which goes onto the domain
+        document. Both nameservers end up with the stored key, so a different
+        one in this PowerDNS is reported and not used. None for a domain that
+        is being switched off and only waits for its order.
         """
+        domain = doc['domain']
         keys_url = f'/zones/{domain}./cryptokeys'
         keys = pdns._request('GET', keys_url).json()
         key = pdns._request('GET', f"{keys_url}/{keys[0]['id']}").json()
         key_id = dnssec_key_id(domain)
-        if self.db.head(key_id).status_code == 404:
+        response = self.db.get(key_id)
+        if response.status_code == 404:
             # the private key is not printed
             print(f"{domain}: DNSSEC key, DS {key['ds'][0]}")
             if self.settings.write:
@@ -207,6 +212,17 @@ class PowerdnsImportCommand(SettingsCommandDb):
                     'dnskey': key['dnskey'], 'ds': key['ds'],
                     'privatekey': key['privatekey'],
                 }).raise_for_status()
+        else:
+            response.raise_for_status()
+            stored = response.json()
+            if doc.get('is_dnssec') is False:
+                return None
+            if stored['dnskey'] != key['dnskey']:
+                print(
+                    f"{domain}: this PowerDNS signs with another key than the"
+                    " stored one; dns-rebuild-powerdns replaces it"
+                )
+            key = stored
         return {'dnssec_ds': key['ds'], 'dnssec_dnskey': key['dnskey']}
 
     def run(self):
@@ -225,24 +241,28 @@ class PowerdnsImportCommand(SettingsCommandDb):
                 domain = doc['domain']
                 if domain not in zones:
                     continue
-                items = self._caa_in_zone(pdns, domain)
-                differs = False
-                if items != doc.get('caa', []):
-                    differs = True
-                    for item in items:
-                        print(
-                            f"{domain}: CAA {item['name']} {item['flag']} "
-                            f"{item['tag']} {item['value']}"
-                        )
-                    if not items:
-                        print(
-                            f"{domain}: document lists CAA, PowerDNS has none"
-                        )
-                    doc['caa'] = items
-                if domain in signed:
-                    signing = {
-                        'is_dnssec': True, **self._import_key(pdns, domain)
-                    }
+                # only added, never removed: the document may already hold
+                # records that wait for their order
+                known = {
+                    (to_fqdn(item['name'], domain), caa_content(item))
+                    for item in doc.get('caa', [])
+                }
+                missing = [
+                    item for item in self._caa_in_zone(pdns, domain)
+                    if (to_fqdn(item['name'], domain), caa_content(item))
+                    not in known
+                ]
+                differs = bool(missing)
+                for item in missing:
+                    print(
+                        f"{domain}: CAA {item['name']} {item['flag']} "
+                        f"{item['tag']} {item['value']}"
+                    )
+                if missing:
+                    doc['caa'] = doc.get('caa', []) + missing
+                public = domain in signed and self._import_key(pdns, doc)
+                if public:
+                    signing = {'is_dnssec': True, **public}
                     if any(doc.get(key) != signing[key] for key in signing):
                         differs = True
                         print(f"{domain}: signed, document gets is_dnssec")

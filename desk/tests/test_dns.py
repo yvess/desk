@@ -303,6 +303,14 @@ class DnsValidatorTestCase(unittest.TestCase):
         self.assertFalse(validator.do_check())
         self.assertIn('DS at the parent zone', validator.mismatches[0])
 
+    def test_another_digest_of_the_same_key_at_the_parent_is_fine(self):
+        sha384 = '1 13 4 ' + 'ab' * 48
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds, sha384]
+        validator.parent_resolver.answers = {('test', 'DS'): [sha384]}
+
+        self.assertTrue(validator.do_check())
+
     def test_a_nameserver_that_does_not_answer_is_reported_once(self):
         """A timeout used to end the whole run with a traceback."""
         validator = self.validator()
@@ -435,6 +443,63 @@ class DocumentProblemsTest(unittest.TestCase):
             self.problems(caa=[caa, dict(caa)]),
             ["CAA test.ch: '0 issue \"ca.example\"' is there twice"],
         )
+
+    def test_records_that_differ_only_in_their_numbers_are_not_doubled(self):
+        srv = {'name': '_sip._tcp', 'targethost': 'sip.test.ch',
+               'priority': 1, 'weight': 1, 'port': 5060}
+        mx = {'host': 'mx1.test.ch', 'priority': 10}
+        self.assertEqual(self.problems(
+            srv=[srv, {**srv, 'port': 5061}], mx=[mx, {**mx, 'priority': 20}],
+        ), [])
+        self.assertEqual(
+            self.problems(mx=[mx, {**mx, 'host': 'mx1.test.ch.'}]),
+            ["MX test.ch: '10 mx1.test.ch' is there twice"],
+        )
+
+    def test_a_number_that_is_none(self):
+        """An empty CAA flag used to end the whole dns-check run."""
+        self.assertEqual(self.problems(
+            caa=[{'name': '@', 'flag': '', 'tag': 'issue', 'value': 'ca.ex'}],
+            mx=[{'host': 'mx1.test.ch', 'priority': None}],
+        ), [
+            'MX test.ch: priority None is not a valid number',
+            "CAA test.ch: flag '' is not a valid number",
+        ])
+
+    def test_an_address_of_the_wrong_kind(self):
+        self.assertEqual(self.problems(
+            a=[{'host': 'www', 'ip': '1.2.3.400'}],
+            aaaa=[{'host': 'www', 'ipv6': '1.2.3.4'},
+                  {'host': 'web', 'ipv6': '2001:db8::1'}],
+        ), [
+            "A www.test.ch: '1.2.3.400' is not an IPv4 address",
+            "AAAA www.test.ch: '1.2.3.4' is not an IPv6 address",
+        ])
+
+    def test_a_variable_the_map_does_not_have(self):
+        self.assertEqual(
+            self.problems(a=[{'host': 'www', 'ip': '$ip_gone'}]),
+            ['A www.test.ch: unknown variable $ip_gone'],
+        )
+
+    def test_a_txt_value_once_bare_and_once_quoted(self):
+        self.assertEqual(self.problems(txt=[
+            {'name': '@', 'content': 'v=spf1 -all'},
+            {'name': '@', 'content': '"v=spf1 -all"'},
+        ]), ["TXT test.ch: 'v=spf1 -all' is there twice"])
+
+    def test_dns_check_survives_a_caa_flag_that_is_no_number(self):
+        doc = {
+            'domain': 'test', 'nameservers': ['ns1.localhost'],
+            'caa': [{'name': '@', 'flag': '', 'tag': 'issue',
+                     'value': 'ca.example'}],
+        }
+        validator = DnsValidator(
+            doc, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=StubResolver(),
+        )
+
+        self.assertFalse(validator.do_check())
 
     def test_dns_check_reports_them_without_asking_the_nameserver(self):
         doc = {

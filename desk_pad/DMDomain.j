@@ -297,10 +297,13 @@
     return nil;
 }
 
-// What PowerDNS would refuse in this document, one line each; empty when it
-// is fine. The same rules as document_problems() in desk/plugin/dns/dnsbase.py,
-// which dns-check runs -- keep the two in step.
-- (CPArray)problems
+// What the worker or PowerDNS would refuse in this document, one line each;
+// empty when it is fine. The same rules as document_problems() in
+// desk/plugin/dns/dnsbase.py, which dns-check runs -- keep the two in step.
+// Like there, the template's records count where the document has none of a
+// type, and a `$ip_` variable counts as the address it stands for. An ipMap of
+// nil (it could not be loaded) leaves the variables unchecked.
+- (CPArray)problemsWithTemplate:(JSObject)template ipMap:(JSObject)ipMap
 {
     var json = [self attributes],
         zone = json.domain,
@@ -331,14 +334,48 @@
             return name;
         return name + "." + zone;
     };
-    (json.a || []).forEach(function(r) { records.push(["A", inZone(r.host), r.ip]); });
-    (json.aaaa || []).forEach(function(r) { records.push(["AAAA", inZone(r.host), r.ipv6]); });
-    (json.cname || []).forEach(function(r) { records.push(["CNAME", inZone(r.alias), r.host]); });
-    (json.mx || []).forEach(function(r) { records.push(["MX", zone, r.host]); });
-    (json.txt || []).forEach(function(r) { records.push(["TXT", inZone(r.name), r.content]); });
-    (json.srv || []).forEach(function(r) { records.push(["SRV", srvName(r.name), r.targethost]); });
-    (json.caa || []).forEach(function(r) {
-        records.push(["CAA", inZone(r.name), r.flag + " " + r.tag + " \"" + r.value + "\""]);
+    // the text of a TXT value that is written as quoted strings
+    var plainTxt = function(value) {
+        value = text(value);
+        if (!/^\s*"(?:[^"\\]|\\.)*"(?:\s+"(?:[^"\\]|\\.)*")*\s*$/.test(value))
+            return value;
+        return value.match(/"(?:[^"\\]|\\.)*"/g).map(function(part) {
+            return part.slice(1, -1).replace(/\\(.)/g, "$1");
+        }).join("");
+    };
+    // the address in its usual spelling, nil when it is none
+    var address = function(type, value) {
+        if (type == "A")
+        {
+            var isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(value) && value.split(".").every(function(part) {
+                return String(Number(part)) == part && Number(part) <= 255;
+            });
+            return isIp ? value : nil;
+        }
+        try {
+            return new URL("http://[" + value + "]/").hostname.slice(1, -1);
+        } catch (error) {
+            return nil;
+        }
+    };
+    var isNumber = function(value, maximum) {
+        return /^\d+$/.test(text(value)) && Number(value) <= maximum;
+    };
+    var entries = function(type) {
+        var own = json[type] || [];
+        return own.length > 0 ? own : (template && template[type]) || [];
+    };
+    // type, absolute name, value, the numbers in front of the value
+    entries("a").forEach(function(r) { records.push(["A", inZone(r.host), r.ip, {}]); });
+    entries("aaaa").forEach(function(r) { records.push(["AAAA", inZone(r.host), r.ipv6, {}]); });
+    entries("cname").forEach(function(r) { records.push(["CNAME", inZone(r.alias), r.host, {}]); });
+    entries("mx").forEach(function(r) { records.push(["MX", zone, r.host, {"priority": r.priority}]); });
+    entries("txt").forEach(function(r) { records.push(["TXT", inZone(r.name), plainTxt(r.content), {}]); });
+    entries("srv").forEach(function(r) {
+        records.push(["SRV", srvName(r.name), r.targethost, {"priority": r.priority, "weight": r.weight, "port": r.port}]);
+    });
+    entries("caa").forEach(function(r) {
+        records.push(["CAA", inZone(r.name), r.tag + " \"" + r.value + "\"", {"flag": r.flag}]);
     });
 
     var seen = {},
@@ -347,15 +384,41 @@
         var type = record[0],
             name = record[1],
             value = text(record[2]),
-            label = type + " " + name,
-            key = [type, name, value].join("|");
+            numbers = record[3],
+            label = type + " " + name;
         if (name.indexOf(" ") >= 0 || (type != "TXT" && type != "CAA" && value.indexOf(" ") >= 0))
             problems.push(label + ": a space in the name or value");
         if (name != zone && name.slice(-zone.length - 1) != "." + zone)
             problems.push(label + ": name is outside the zone");
-        if (seen[key])
-            problems.push(label + ": '" + value + "' is there twice");
-        seen[key] = true;
+        if (type == "A" || type == "AAAA")
+        {
+            var isVariable = value.indexOf("$ip_") == 0,
+                resolved = isVariable && ipMap ? text(ipMap[value]) : value;
+            if (isVariable && ipMap && !resolved)
+                problems.push(label + ": unknown variable " + value);
+            else if (!isVariable || ipMap)
+            {
+                var ip = address(type, resolved);
+                if (ip)
+                    value = ip;
+                else
+                    problems.push(label + ": '" + resolved + "' is not an " + (type == "A" ? "IPv4" : "IPv6") + " address");
+            }
+        }
+        else if (type == "MX" || type == "SRV" || type == "CNAME")
+            value = value.replace(/\.+$/, "");
+        var content = [];
+        for (var key in numbers)
+        {
+            if (!isNumber(numbers[key], key == "flag" ? 255 : 65535))
+                problems.push(label + ": " + key + " '" + text(numbers[key]) + "' is not a valid number");
+            content.push(text(numbers[key]));
+        }
+        content = content.concat(value).join(" ");
+        var seenKey = [type, name, content].join("|");
+        if (seen[seenKey])
+            problems.push(label + ": '" + content + "' is there twice");
+        seen[seenKey] = true;
         (typesAt[name] = typesAt[name] || []).push(type);
     });
     for (var name in typesAt)

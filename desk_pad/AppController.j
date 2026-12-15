@@ -18,6 +18,7 @@
 @import "DMClient.j"
 @import "DMClientViewController.j"
 @import "DMDomain.j"
+@import "DMGrowl.j"
 @import "DMDomainViewController.j"
 @import "DMOrder.j"
 @import "DMInspectorItem.j"
@@ -148,7 +149,7 @@ var defaultGrowlCenter = nil;
         }
         if (data.doc.state == 'error')
         {
-            [defaultGrowlCenter pushNotificationWithTitle:title message:message icon:TNGrowlIconError];
+            [defaultGrowlCenter pushStickyErrorWithTitle:title message:message];
         } else {
             [defaultGrowlCenter pushNotificationWithTitle:title message:message];
         }

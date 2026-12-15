@@ -76,7 +76,9 @@ one nameserver:
 
 For each signed zone that has a domain document it stores the key in its key
 document and sets `is_dnssec`, `dnssec_ds` and `dnssec_dnskey` on the domain
-document. The private key is never printed. The same command takes over CAA records, see
+document. The private key is never printed. If a key is stored already, that one
+counts: a PowerDNS signing with another one is reported, and
+`./dworker dns-rebuild-powerdns <domain>` gives it the stored key. The same command takes over CAA records, see
 [CAA records](dns-caa.md).
 
 Until the import has run, such a zone is simply left alone: its document has

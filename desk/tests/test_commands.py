@@ -299,7 +299,7 @@ class PowerdnsApiStub:
             ])
         if request.method == 'GET' and '/cryptokeys' in request.url.path:
             key = {'id': 1, 'dnskey': '257 3 13 abc',
-                   'ds': ['36924 13 2 abc'],
+                   'ds': ['12345 13 2 abc'],
                    'privatekey': 'the-private-key'}
             listing = request.url.path.endswith('/cryptokeys')
             return httpx.Response(200, json=[key] if listing else key)
@@ -499,14 +499,14 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
     CAA = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'letsencrypt.org'}
 
     def run_command(self, write=False, doc_caa=None, zones=('test.ch.',),
-                    signed=False):
+                    signed=False, docs=None, **fields):
         doc = {'_id': 'domain-test-ch', '_rev': '3-c', 'type': 'domain',
-               'domain': 'test.ch', 'state': 'active'}
+               'domain': 'test.ch', 'state': 'active', **fields}
         if doc_caa is not None:
             doc['caa'] = doc_caa
         self.couch = CouchStub(views={'domain_by_name': [
             {'id': 'domain-test-ch', 'key': 'test.ch', 'doc': doc},
-        ]})
+        ]}, docs=docs)
         api = PowerdnsApiStub(zones=zones)
         api.signed = signed
         api.rrsets = [
@@ -554,6 +554,38 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
         self.assertEqual(self.couch.written(), [])
         self.assertIn('0 documents updated', self.output.getvalue())
 
+    def test_a_record_that_waits_for_its_order_is_kept(self):
+        """Running the import again used to drop it."""
+        waiting = {**self.CAA, 'value': 'ca.example'}
+        self.run_command(write=True, doc_caa=[waiting])
+
+        written, = self.couch.written()
+        self.assertEqual(written['caa'], [waiting, self.CAA])
+
+    def test_the_stored_key_wins_over_another_one_in_this_powerdns(self):
+        """Its DS is the one for the registrar, on both nameservers."""
+        self.run_command(
+            write=True, doc_caa=[self.CAA], signed=True,
+            docs={'dnsseckey-test.ch': {
+                'dnskey': '257 3 13 stored', 'ds': ['1 13 2 stored'],
+            }},
+        )
+
+        written, = self.couch.written()
+        self.assertEqual(written['dnssec_ds'], ['1 13 2 stored'])
+        self.assertEqual(written['dnssec_dnskey'], '257 3 13 stored')
+        self.assertIn('another key', self.output.getvalue())
+
+    def test_a_domain_being_switched_off_is_left_alone(self):
+        self.run_command(
+            write=True, doc_caa=[self.CAA], signed=True, is_dnssec=False,
+            docs={'dnsseckey-test.ch': {
+                'dnskey': '257 3 13 abc', 'ds': ['12345 13 2 abc'],
+            }},
+        )
+
+        self.assertEqual(self.couch.written(), [])
+
     def test_powerdns_is_never_written(self):
         self.run_command(write=True)
 
@@ -570,20 +602,20 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
         by_id = {doc['_id']: doc for doc in self.couch.written()}
         self.assertTrue(by_id['domain-test-ch']['is_dnssec'])
         self.assertEqual(
-            by_id['domain-test-ch']['dnssec_ds'], ['36924 13 2 abc']
+            by_id['domain-test-ch']['dnssec_ds'], ['12345 13 2 abc']
         )
         self.assertEqual(
             by_id['domain-test-ch']['dnssec_dnskey'], '257 3 13 abc'
         )
         key = by_id['dnsseckey-test.ch']
         self.assertEqual(key['privatekey'], 'the-private-key')
-        self.assertEqual(key['ds'], ['36924 13 2 abc'])
+        self.assertEqual(key['ds'], ['12345 13 2 abc'])
 
     def test_the_private_key_is_never_printed(self):
         self.run_command(signed=True)
 
         self.assertEqual(self.couch.written(), [])
-        self.assertIn('test.ch: DNSSEC key, DS 36924 13 2 abc',
+        self.assertIn('test.ch: DNSSEC key, DS 12345 13 2 abc',
                       self.output.getvalue())
         self.assertNotIn('the-private-key', self.output.getvalue())
 

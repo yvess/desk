@@ -10,7 +10,7 @@ import unittest
 import httpx
 
 from desk import Foreman, Worker
-from desk.plugin.base import Updater
+from desk.plugin.base import MergedDoc, Updater
 from desk.plugin.dns.powerdns import Powerdns
 from desk.utils import AttributeDict, CouchDBClient, ObjectDict, decode_json
 
@@ -155,9 +155,13 @@ class FakeCouch:
     def __init__(self, docs):
         self.docs = {doc['_id']: doc for doc in docs}
         self.design_puts = []
+        # ids of documents CouchDB answers 500 for
+        self.failing = ()
 
     def handler(self, request):
         doc_id = request.url.path.removeprefix('/desk_drawer/')
+        if doc_id in self.failing:
+            return httpx.Response(500, json={'error': 'internal'})
         if request.method == 'PUT':
             if doc_id.startswith('_design/'):
                 self.design_puts.append(doc_id)
@@ -317,6 +321,16 @@ class FailedTaskTestCase(unittest.TestCase):
             self.couch.design_puts,
         )
 
+    def test_an_order_completes_when_the_dnssec_part_fails(self):
+        done1, done2 = self.task('ns1', 'done'), self.task('ns2', 'done')
+        domain = {**self.domain(), 'is_dnssec': True}
+        foreman = self.daemon(Foreman, [self.order(), done1, done2, domain])
+        self.couch.failing = ('dnsseckey-test.ch',)
+        foreman._update_order([{'doc': done1}])
+        foreman._update_order([{'doc': done2}])
+
+        self.assertEqual(self.couch.docs['order-1']['state'], 'done')
+
 
 class DnssecSettleTestCase(unittest.TestCase):
     """When an order is done the foreman shows the DS on the domain document,
@@ -326,9 +340,13 @@ class DnssecSettleTestCase(unittest.TestCase):
            'dnskey': '257 3 13 public', 'ds': ['1 13 2 abc'],
            'privatekey': 'private'}
 
-    def settle(self, domain, next_state='active', key=True):
+    def settle(self, domain, next_state='active', key=True, docs=None,
+               conflicts=0):
+        MergedDoc.cache = {}
         self.requests = []
-        docs = {'dnsseckey-test.ch': self.KEY} if key else {}
+        docs = {**({'dnsseckey-test.ch': self.KEY} if key else {}),
+                **(docs or {})}
+        refused = iter([409] * conflicts)
 
         def handler(request):
             doc_id = request.url.path.removeprefix('/desk_drawer/')
@@ -337,6 +355,8 @@ class DnssecSettleTestCase(unittest.TestCase):
                 return httpx.Response(404, json={'error': 'not_found'})
             if request.method == 'GET':
                 return httpx.Response(200, json=docs[doc_id])
+            if request.method == 'PUT' and next(refused, None):
+                return httpx.Response(409, json={'error': 'conflict'})
             return httpx.Response(200, json={'ok': True})
 
         foreman = object.__new__(Foreman)
@@ -392,6 +412,34 @@ class DnssecSettleTestCase(unittest.TestCase):
         self.settle({'is_dnssec': True}, next_state='deleted')
 
         self.assertEqual(len(self.written('DELETE')), 1)
+
+    def test_a_save_in_the_pad_at_the_same_moment_is_kept(self):
+        """The 409 used to end the foreman's queue, the order stayed open."""
+        saved = {'_id': 'domain-test-ch', '_rev': '9-pad', 'type': 'domain',
+                 'domain': 'test.ch', 'is_dnssec': True, 'ttl': '600'}
+        self.settle(
+            {'is_dnssec': True}, docs={'domain-test-ch': saved}, conflicts=1
+        )
+
+        _, (_, doc) = self.written('PUT')
+        self.assertEqual(doc['_rev'], '9-pad')
+        self.assertEqual(doc['ttl'], '600')
+        self.assertEqual(doc['dnssec_ds'], ['1 13 2 abc'])
+
+    def test_switched_off_wins_over_the_template(self):
+        template = {'_id': 'template-1', 'is_dnssec': True}
+        self.settle({'is_dnssec': False, 'template_id': 'template-1'},
+                    docs={'template-1': template})
+
+        self.assertEqual(len(self.written('DELETE')), 1)
+
+    def test_a_domain_signed_by_its_template_shows_the_ds(self):
+        template = {'_id': 'template-1', 'is_dnssec': True}
+        self.settle({'template_id': 'template-1'},
+                    docs={'template-1': template})
+
+        (_, doc), = self.written('PUT')
+        self.assertEqual(doc['dnssec_ds'], ['1 13 2 abc'])
 
     def test_a_document_without_the_field_is_left_alone(self):
         """Dropped by a writer that does not know it: nothing was asked."""
