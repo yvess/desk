@@ -131,6 +131,9 @@ class DnsValidator(object):
         return is_valid
 
     def do_check(self):
+        for problem in document_problems(self.doc, self.lookup_map):
+            self.valid.append(False)
+            self.mismatches.append(f"document: {problem}")
         for ns in self.doc['nameservers']:
             if ns in self.unreachable:
                 self._unreachable(ns, 'see above')
@@ -202,6 +205,61 @@ def srv_fqdn(name, domain):
     if name == domain or name.endswith(f'.{domain}'):
         return name
     return f'{name}.{domain}'
+
+
+def document_problems(doc, lookup_map=None):
+    """What PowerDNS would refuse in a domain document, one line each.
+
+    A zone can answer every record of such a document and still be out of
+    reach: the next change of the record type is rejected as a whole. Checked
+    here, without asking anyone, so `dns-check` names them beforehand.
+    """
+    domain = doc['domain']
+    lookup_map = lookup_map or {}
+    problems = []
+    # (type, absolute name, value) for every record; a `$ip_` variable counts
+    # as the address it stands for, so it can double a literal one
+    records = []
+    for item in doc.get('a', []):
+        records.append(('A', to_fqdn(item['host'], domain), item['ip']))
+    for item in doc.get('aaaa', []):
+        records.append(('AAAA', to_fqdn(item['host'], domain), item['ipv6']))
+    for item in doc.get('cname', []):
+        records.append(('CNAME', to_fqdn(item['alias'], domain), item['host']))
+    for item in doc.get('mx', []):
+        records.append(('MX', domain, item['host']))
+    for item in doc.get('txt', []):
+        records.append(('TXT', to_fqdn(item['name'], domain), item['content']))
+    for item in doc.get('srv', []):
+        records.append(
+            ('SRV', srv_fqdn(item['name'], domain), item['targethost'])
+        )
+
+    seen = set()
+    for rtype, name, value in records:
+        value = str(lookup_map.get(value, value))
+        if ' ' in name or (rtype != 'TXT' and ' ' in value):
+            problems.append(f"{rtype} {name}: a space in the name or value")
+        if name != domain and not name.endswith(f'.{domain}'):
+            problems.append(f"{rtype} {name}: name is outside the zone")
+        if (rtype, name, value) in seen:
+            problems.append(f"{rtype} {name}: {value!r} is there twice")
+        seen.add((rtype, name, value))
+
+    types_at = {}
+    for rtype, name, value in records:
+        types_at.setdefault(name, []).append(rtype)
+    for name, types in types_at.items():
+        if 'CNAME' not in types:
+            continue
+        if name == domain:
+            problems.append(f"CNAME {name}: not allowed at the zone itself")
+        elif len(types) > 1:
+            others = ', '.join(sorted(set(types) - {'CNAME'}) or ['CNAME'])
+            problems.append(
+                f"CNAME {name}: the name also has other records ({others})"
+            )
+    return problems
 
 
 def from_fqdn(name, domain):
