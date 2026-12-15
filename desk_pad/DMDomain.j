@@ -128,6 +128,15 @@
     // both nameservers sign (read-only in the pad, for the registrar)
     BOOL isDnssec          @accessors;
     COItemsParent dnssecDs @accessors;
+    // isDnssec as CouchDB has it, to notice that it is being switched off
+    BOOL savedDnssec       @accessors(readonly);
+}
+
+// runs on load, and again after a successful save
+- (void)setAttributes:(JSObject)attributes
+{
+    [super setAttributes:attributes];
+    savedDnssec = isDnssec;
 }
 
 - (CPString)nameIdentifierString

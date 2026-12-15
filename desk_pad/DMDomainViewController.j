@@ -32,6 +32,8 @@
     CPMutableDictionary   itemLookup @accessors;
     TNGrowlCenter         growlCenter;
     DMDomain              currentDomain @accessors;
+    CPPopover             popoverDnssecOff;
+    DMDomain              dnssecOffItem;
 }
 
 - (id)initWithCibName:(CPString) aCibNameOrNil
@@ -53,9 +55,29 @@
     return self;
 }
 
+// Called when an order is done. The nameserver makes the DNSSEC key while the
+// order runs, so a DS that was not there before means a new key.
 - (void)reloadItems
 {
+    var dsBefore = {};
+    [items enumerateObjectsUsingBlock:function(item) {
+        dsBefore[[item coId]] = [item dnssecDsText];
+    }];
     [self setItems:[modelClass allWithParams:@{} withPath:@"/api/domains_by_name"]];
+    [items enumerateObjectsUsingBlock:function(item) {
+        if ([[[item dnssecDs] items] count] > 0 && [item dnssecDsText] != dsBefore[[item coId]])
+        {
+            var keyTag = [[item dnssecDs] items][0].split(" ")[0],
+                message = [CPString stringWithFormat:@"domain: %@ \nkey tag: %@\n-> enter the new DS at the registrar", [item domain], keyTag],
+                lifeTime = [growlCenter lifeDefaultTime];
+            // stays until it is clicked: a week, the timer has no "never"
+            [growlCenter setLifeDefaultTime:7 * 24 * 3600];
+            [growlCenter pushNotificationWithTitle:@"new DNSSEC key generated" message:message];
+            [growlCenter setLifeDefaultTime:lifeTime];
+            // green: the one toast that asks for something to be done
+            [[growlCenter._notifications lastObject] setBackgroundColor:[CPColor colorWithHexString:@"166534"]];
+        }
+    }];
 }
 
 - (void)addRecord:(id)sender
@@ -214,6 +236,7 @@
 - (void)updateDomainOutline:(id) aItem
 {
     [popoverDomain close];
+    [popoverDnssecOff close];
     var clientIndex = [clients indexOfObject:[clientLookup objectForKey:[aItem clientId]]];
     [clientsForDomainPopUp selectItemAtIndex:clientIndex];
     var objectPassingFunction = function(object, index, context) {
@@ -268,6 +291,12 @@
 {
     [window.popovers addObject:popoverDomain];
     [window.popovers addObject:popoverTpl];
+
+    popoverDnssecOff = [[CPPopover alloc] init];
+    [popoverDnssecOff setAnimates:NO];
+    [popoverDnssecOff setDelegate:self];
+    [popoverDnssecOff setContentViewController:[[CPViewController alloc] init]];
+    [window.popovers addObject:popoverDnssecOff];
 }
 
 - (void)viewDidLoad
@@ -339,6 +368,67 @@
         return;
     }
 
+    if ([item savedDnssec] && ![item isDnssec])
+    {
+        [self confirmDnssecOff:item sender:sender];
+        return;
+    }
+    [self saveDomain:item sender:sender];
+}
+
+// Asks at the save button. The popover stays until it is answered; closed any
+// other way (another domain, another tab) it counts as "Cancel".
+- (void)confirmDnssecOff:(id)item sender:(id)sender
+{
+    if ([popoverDnssecOff isShown])
+        return;
+    dnssecOffItem = item;
+    [[popoverDnssecOff contentViewController] setView:[self viewDnssecOff:item]];
+    [popoverDnssecOff showRelativeToRect:nil ofView:sender preferredEdge:CPMinYEdge];
+}
+
+- (CPView)viewDnssecOff:(id)item
+{
+    var view = [[CPView alloc] initWithFrame:CGRectMake(0, 0, 330, 134)],
+        title = [[CPTextField alloc] initWithFrame:CGRectMake(14, 14, 302, 20)],
+        text = [[CPTextField alloc] initWithFrame:CGRectMake(14, 38, 302, 40)],
+        cancelButton = [CPButton buttonWithTitle:@"Cancel"],
+        disableButton = [CPButton buttonWithTitle:@"Disable DNSSEC"];
+    [title setStringValue:[CPString stringWithFormat:@"Disable DNSSEC for %@?", [item domain]]];
+    [title setFont:[CPFont boldSystemFontOfSize:12]];
+    [title setLineBreakMode:CPLineBreakByTruncatingTail];
+    [text setStringValue:@"Remove the DS at the registrar first, or the domain goes offline for many users."];
+    [text setLineBreakMode:CPLineBreakByWordWrapping];
+    [cancelButton setFrame:CGRectMake(106, 94, 80, 25)];
+    [cancelButton setTarget:popoverDnssecOff];
+    [cancelButton setAction:@selector(close)];
+    [disableButton setFrame:CGRectMake(196, 94, 120, 25)];
+    [disableButton setTarget:self];
+    [disableButton setAction:@selector(disableDnssec:)];
+    [[title, text, cancelButton, disableButton] enumerateObjectsUsingBlock:function(subview) {
+        [view addSubview:subview];
+    }];
+    return view;
+}
+
+- (void)disableDnssec:(id)sender
+{
+    var item = dnssecOffItem;
+    dnssecOffItem = nil;
+    [popoverDnssecOff close];
+    [item setIsDnssec:NO];
+    [self saveDomain:item sender:saveModelButton];
+}
+
+- (void)popoverWillClose:(CPPopover)aPopover
+{
+    [dnssecOffItem setIsDnssec:YES];
+    dnssecOffItem = nil;
+}
+
+- (void)saveDomain:(id)item sender:(id)sender
+{
+    [popoverDnssecOff close];
     switch (item.state)
     {
         case @"active":
