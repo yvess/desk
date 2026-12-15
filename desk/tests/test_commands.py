@@ -572,6 +572,9 @@ class PowerdnsImportCommandTestCase(unittest.TestCase):
         self.assertEqual(
             by_id['domain-test-ch']['dnssec_ds'], ['36924 13 2 abc']
         )
+        self.assertEqual(
+            by_id['domain-test-ch']['dnssec_dnskey'], '257 3 13 abc'
+        )
         key = by_id['dnsseckey-test.ch']
         self.assertEqual(key['privatekey'], 'the-private-key')
         self.assertEqual(key['ds'], ['36924 13 2 abc'])

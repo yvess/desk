@@ -323,7 +323,8 @@ class DnssecSettleTestCase(unittest.TestCase):
     or removes the key document of a domain that is no longer signed."""
 
     KEY = {'_id': 'dnsseckey-test.ch', '_rev': '1-k', 'type': 'dnssec_key',
-           'ds': ['1 13 2 abc'], 'privatekey': 'private'}
+           'dnskey': '257 3 13 public', 'ds': ['1 13 2 abc'],
+           'privatekey': 'private'}
 
     def settle(self, domain, next_state='active', key=True):
         self.requests = []
@@ -359,16 +360,25 @@ class DnssecSettleTestCase(unittest.TestCase):
         (doc_id, doc), = self.written('PUT')
         self.assertEqual(doc_id, 'domain-test-ch')
         self.assertEqual(doc['dnssec_ds'], ['1 13 2 abc'])
+        self.assertEqual(doc['dnssec_dnskey'], '257 3 13 public')
         self.assertNotIn('privatekey', doc)
         self.assertEqual(self.written('DELETE'), [])
 
     def test_a_document_that_already_shows_it_is_not_written(self):
-        self.settle({'is_dnssec': True, 'dnssec_ds': ['1 13 2 abc']})
+        self.settle({'is_dnssec': True, 'dnssec_ds': ['1 13 2 abc'],
+                     'dnssec_dnskey': '257 3 13 public'})
 
         self.assertEqual(self.written('PUT'), [])
 
+    def test_a_document_signed_before_the_public_key_was_shown_gets_it(self):
+        self.settle({'is_dnssec': True, 'dnssec_ds': ['1 13 2 abc']})
+
+        (_, doc), = self.written('PUT')
+        self.assertEqual(doc['dnssec_dnskey'], '257 3 13 public')
+
     def test_switched_off_deletes_the_key_document_and_the_ds(self):
-        self.settle({'is_dnssec': False, 'dnssec_ds': ['1 13 2 abc']})
+        self.settle({'is_dnssec': False, 'dnssec_ds': ['1 13 2 abc'],
+                     'dnssec_dnskey': '257 3 13 public'})
 
         self.assertEqual(
             [doc_id for doc_id, _ in self.written('DELETE')],
@@ -376,6 +386,7 @@ class DnssecSettleTestCase(unittest.TestCase):
         )
         (_, doc), = self.written('PUT')
         self.assertNotIn('dnssec_ds', doc)
+        self.assertNotIn('dnssec_dnskey', doc)
 
     def test_a_deleted_domain_loses_its_key_document(self):
         self.settle({'is_dnssec': True}, next_state='deleted')

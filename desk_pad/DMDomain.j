@@ -124,10 +124,11 @@
     COItemsParent txt      @accessors(readonly);
     COItemsParent srv      @accessors(readonly);
     COItemsParent caa      @accessors(readonly);
-    // DNSSEC: the switch, and the DS records the foreman copies here once
-    // both nameservers sign (read-only in the pad, for the registrar)
+    // DNSSEC: the switch, and the DS records and public key the foreman copies
+    // here once both nameservers sign (read-only in the pad, for the registrar)
     BOOL isDnssec          @accessors;
     COItemsParent dnssecDs @accessors;
+    CPString dnssecDnskey  @accessors;
     // isDnssec as CouchDB has it, to notice that it is being switched off
     BOOL savedDnssec       @accessors(readonly);
 }
@@ -274,23 +275,26 @@
     {
         json['dnssec_ds'] = [dnssecDs items];
     }
+    if (dnssecDnskey)
+    {
+        json['dnssec_dnskey'] = dnssecDnskey;
+    }
     json['type'] = [[self class] underscoreName];
     return json;
 }
 
-// The DS records for the registrar, one line each; the SHA-256 one (digest
-// type 2) is the one registrars ask for.
-- (CPString)dnssecDsText
+// What the registrar asks for: key tag, algorithm, digest type and digest of
+// the SHA-256 DS (digest type 2); nil as long as there is no key.
+- (CPArray)registrarDs
 {
-    if (!dnssecDs || [[dnssecDs items] count] == 0)
+    var records = dnssecDs ? [dnssecDs items] : [];
+    for (var i = 0; i < records.length; i++)
     {
-        return isDnssec ? @"DS: after the next order" : @"";
+        var parts = records[i].split(" ");
+        if (parts[2] == "2")
+            return parts;
     }
-    return [dnssecDs items].map(function(ds) {
-        var parts = ds.split(" ");
-        return "tag " + parts[0] + ", algorithm " + parts[1] +
-               ", digest type " + parts[2] + "\n" + parts[3];
-    }).join("\n");
+    return nil;
 }
 
 // What PowerDNS would refuse in this document, one line each; empty when it

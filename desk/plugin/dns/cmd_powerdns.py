@@ -192,7 +192,7 @@ class PowerdnsImportCommand(SettingsCommandDb):
     def _import_key(self, pdns, domain):
         """Store a signed zone's key, unless its key document is there.
 
-        Returns the key's DS records, which go onto the domain document.
+        Returns the key's public part, which goes onto the domain document.
         """
         keys_url = f'/zones/{domain}./cryptokeys'
         keys = pdns._request('GET', keys_url).json()
@@ -207,7 +207,7 @@ class PowerdnsImportCommand(SettingsCommandDb):
                     'dnskey': key['dnskey'], 'ds': key['ds'],
                     'privatekey': key['privatekey'],
                 }).raise_for_status()
-        return key['ds']
+        return {'dnssec_ds': key['ds'], 'dnssec_dnskey': key['dnskey']}
 
     def run(self):
         changed = 0
@@ -240,12 +240,13 @@ class PowerdnsImportCommand(SettingsCommandDb):
                         )
                     doc['caa'] = items
                 if domain in signed:
-                    ds = self._import_key(pdns, domain)
-                    if not doc.get('is_dnssec') or doc.get('dnssec_ds') != ds:
+                    signing = {
+                        'is_dnssec': True, **self._import_key(pdns, domain)
+                    }
+                    if any(doc.get(key) != signing[key] for key in signing):
                         differs = True
                         print(f"{domain}: signed, document gets is_dnssec")
-                        doc['is_dnssec'] = True
-                        doc['dnssec_ds'] = ds
+                        doc.update(signing)
                 if not differs:
                     continue
                 changed += 1

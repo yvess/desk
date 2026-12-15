@@ -332,9 +332,10 @@ class Foreman(Worker):
         """After both nameservers are done: show the DS, or forget the key.
 
         The workers store a signed domain's key in a document of its own.
-        Its DS records are public and have to be entered at the registrar by
-        hand, so they are copied onto the domain document, where the pad
-        shows them. A domain that is no longer signed, or gone, loses both.
+        Its DS records and public key are what the registrar asks for (.eu
+        wants the key too), so they are copied onto the domain document, where
+        the pad shows them. A domain that is no longer signed, or gone, loses
+        them and the key document.
         Without a `is_dnssec` field nothing was asked for and nothing is done.
         """
         if doc.get('is_dnssec') is None and next_state != 'deleted':
@@ -347,17 +348,21 @@ class Foreman(Worker):
             response.raise_for_status()
             key_doc = response.json()
         signed = bool(doc.get('is_dnssec')) and next_state != 'deleted'
-        ds = key_doc['ds'] if signed and key_doc else None
+        public = {}
+        if signed and key_doc:
+            public = {
+                'dnssec_ds': key_doc['ds'], 'dnssec_dnskey': key_doc['dnskey']
+            }
 
         if key_doc and not signed:
             self.db.delete(
                 key_id, params=dict(rev=key_doc['_rev'])
             ).raise_for_status()
-        if doc.get('dnssec_ds') != ds:
-            if ds:
-                doc.dnssec_ds = ds
-            else:
-                del doc['dnssec_ds']
+        fields = ('dnssec_ds', 'dnssec_dnskey')
+        if {field: doc[field] for field in fields if field in doc} != public:
+            for field in fields:
+                doc.pop(field, None)
+            doc.update(public)
             self.db.put(
                 url=doc._id, content=encode_json(doc)
             ).raise_for_status()

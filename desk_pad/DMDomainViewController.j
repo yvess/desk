@@ -23,6 +23,7 @@
     @outlet              CPView viewDomainSrv;
     @outlet              CPPopUpButton tplForDomainPopUp;
     @outlet              CPButton showTplButton;
+    @outlet              CPButton showDsButton;
     @outlet              CPPopover popoverTpl;
     @outlet              CPWebView webviewTpl;
 
@@ -32,6 +33,7 @@
     CPMutableDictionary   itemLookup @accessors;
     TNGrowlCenter         growlCenter;
     DMDomain              currentDomain @accessors;
+    CPPopover             popoverDs;
     CPPopover             popoverDnssecOff;
     DMDomain              dnssecOffItem;
 }
@@ -61,21 +63,35 @@
 {
     var dsBefore = {};
     [items enumerateObjectsUsingBlock:function(item) {
-        dsBefore[[item coId]] = [item dnssecDsText];
+        dsBefore[[item coId]] = String([item registrarDs]);
     }];
     [self setItems:[modelClass allWithParams:@{} withPath:@"/api/domains_by_name"]];
     [items enumerateObjectsUsingBlock:function(item) {
-        if ([[[item dnssecDs] items] count] > 0 && [item dnssecDsText] != dsBefore[[item coId]])
+        var ds = [item registrarDs];
+        if (ds && String(ds) != dsBefore[[item coId]])
         {
-            var keyTag = [[item dnssecDs] items][0].split(" ")[0],
-                message = [CPString stringWithFormat:@"domain: %@ \nkey tag: %@\n-> enter the new DS at the registrar", [item domain], keyTag],
+            var message = [CPString stringWithFormat:@"domain: %@ \nkey tag: %@\n-> click to show the DS for the registrar", [item domain], ds[0]],
                 lifeTime = [growlCenter lifeDefaultTime];
             // stays until it is clicked: a week, the timer has no "never"
             [growlCenter setLifeDefaultTime:7 * 24 * 3600];
-            [growlCenter pushNotificationWithTitle:@"new DNSSEC key generated" message:message];
+            [growlCenter pushNotificationWithTitle:@"new DNSSEC key generated" message:message customIcon:TNGrowlIconInfo
+                target:self action:@selector(toast:showDsForId:) actionParameters:[item coId]];
             [growlCenter setLifeDefaultTime:lifeTime];
             // green: the one toast that asks for something to be done
             [[growlCenter._notifications lastObject] setBackgroundColor:[CPColor colorWithHexString:@"166534"]];
+        }
+    }];
+}
+
+- (void)toast:(id)aToast showDsForId:(CPString)aCoId
+{
+    [[CPApp delegate] switchTabFromButton:@"DNS"];
+    [[arrayController arrangedObjects] enumerateObjectsUsingBlock:function(item, index) {
+        if ([item coId] == aCoId)
+        {
+            [arrayController setSelectionIndex:index];
+            [itemsTable scrollRowToVisible:index];
+            [self showDs:showDsButton];
         }
     }];
 }
@@ -219,6 +235,52 @@
     }
 }
 
+- (void)showDs:(id)sender
+{
+    if ([popoverDs isShown])
+    {
+        [popoverDs close];
+        return;
+    }
+    // a web view like the one for the template: the text in it can be copied
+    // .eu has two values more, one of them the long public key
+    var item = [self lastSelectedObject],
+        isEu = /\.eu$/.test([item domain]),
+        frame = isEu ? CGRectMake(0, 0, 730, 325) : CGRectMake(0, 0, 540, 235),
+        webview = [[CPWebView alloc] initWithFrame:frame],
+        text = [self dsText:item].replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    [[popoverDs contentViewController] setView:webview];
+    [popoverDs showRelativeToRect:nil ofView:sender preferredEdge:nil];
+    [webview loadHTMLString:@"<html><body><pre>" + text + @"</pre></body></html>"];
+}
+
+// The labels are the ones in Infomaniak's DNSSEC form. Each value is on a line
+// of its own, a triple click selects it.
+- (CPString)dsText:(id)item
+{
+    var ds = [item registrarDs],
+        algorithms = {"8": " (RSA / SHA-256)", "13": " (ECDSA P-256 / SHA-256)"},
+        lines = ["DS for the registrar: " + [item domain], ""];
+    if (!ds)
+    {
+        lines.push("Save and send the order first, the key is created then.");
+        return lines.join("\n");
+    }
+    lines.push("Key", ds[0], "",
+               "Algorithm", ds[1] + (algorithms[ds[1]] || ""), "",
+               "Hash type", "2 (SHA-256)", "",
+               "Hash", ds[3]);
+    if (/\.eu$/.test([item domain]))
+    {
+        // "257 3 13 <key>"
+        var key = [item dnssecDnskey] ? [item dnssecDnskey].split(" ") : nil,
+            missing = "missing: save and send an order";
+        lines.push("", "Flags", key ? key[0] : missing, "",
+                   "Public key", key ? key[3] : missing);
+    }
+    return lines.join("\n");
+}
+
 - (void)setClientId:(id)sender
 {
     var item = [self lastSelectedObject],
@@ -236,6 +298,7 @@
 - (void)updateDomainOutline:(id) aItem
 {
     [popoverDomain close];
+    [popoverDs close];
     [popoverDnssecOff close];
     var clientIndex = [clients indexOfObject:[clientLookup objectForKey:[aItem clientId]]];
     [clientsForDomainPopUp selectItemAtIndex:clientIndex];
@@ -292,6 +355,11 @@
     [window.popovers addObject:popoverDomain];
     [window.popovers addObject:popoverTpl];
 
+    popoverDs = [[CPPopover alloc] init];
+    [popoverDs setAnimates:NO];
+    [popoverDs setContentViewController:[[CPViewController alloc] init]];
+    [window.popovers addObject:popoverDs];
+
     popoverDnssecOff = [[CPPopover alloc] init];
     [popoverDnssecOff setAnimates:NO];
     [popoverDnssecOff setDelegate:self];
@@ -336,6 +404,12 @@
 
     [showTplButton setAction:@selector(showTpl:)];
     [showTplButton setTarget:self];
+
+    // hidden in the cib, shown for a domain with DNSSEC
+    [showDsButton setAction:@selector(showDs:)];
+    [showDsButton setTarget:self];
+    [showDsButton bind:CPHiddenBinding toObject:arrayController withKeyPath:@"selection.isDnssec"
+        options:@{CPValueTransformerNameBindingOption: CPNegateBooleanTransformerName}];
 }
 
 - (void)domainWasRemoved:(CPNotification)notification
