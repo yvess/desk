@@ -254,7 +254,7 @@ class FailedTaskTestCase(unittest.TestCase):
         worker = self.daemon(Worker, [self.task('ns1', 'new'), self.domain()])
 
         def unknown_variable(doc):
-            raise ValueError('unknown variable $ip_tokyo')
+            raise ValueError('unknown variable $ip_gone')
 
         worker._do_task = unknown_variable
         worker._run_tasks(task_id='task-ns1', docs=['domain-test-ch'])
@@ -263,7 +263,7 @@ class FailedTaskTestCase(unittest.TestCase):
         self.assertEqual(
             task['text'],
             'test.ch (domain-test-ch): '
-            'ValueError: unknown variable $ip_tokyo',
+            'ValueError: unknown variable $ip_gone',
         )
 
     def test_a_successful_task_is_done_and_has_no_text(self):
