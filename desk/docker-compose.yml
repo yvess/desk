@@ -39,7 +39,7 @@ services:
       # there. Production copies a release build into desk_pad/Frameworks.
 
   dnsa:
-    image: yvess/desk-dns:0.6.0-pdns5.1.7
+    image: yvess/desk-dns:0.6.1-pdns5.1.7
     hostname: ns1.localhost
     environment:
       TERM: xterm-256color
@@ -62,7 +62,7 @@ services:
           - ns1.localhost
 
   dnsb:
-    image: yvess/desk-dns:0.6.0-pdns5.1.7
+    image: yvess/desk-dns:0.6.1-pdns5.1.7
     hostname: ns2.localhost
     environment:
       TERM: xterm-256color
