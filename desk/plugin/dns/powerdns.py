@@ -10,14 +10,18 @@ from collections import OrderedDict
 
 import httpx
 
-from desk.plugin.dns import DnsBase, from_fqdn, txt_plain, txt_value
+from desk.plugin.dns import (
+    DnsBase, caa_content, from_fqdn, txt_plain, txt_value
+)
 
 SOA_FORMAT = (
     "{primary} {hostmaster} {serial} {soa_refresh} {soa_retry} "
     "{soa_expire} {soa_default_ttl}"
 )
 # every record type this worker manages; anything else in the zone is left alone
-MANAGED_TYPES = ('SOA', 'NS', 'A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV')
+MANAGED_TYPES = (
+    'SOA', 'NS', 'A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'CAA'
+)
 # a single <character-string> in a TXT record holds at most this many bytes
 TXT_CHUNK = 255
 
@@ -107,6 +111,8 @@ class Powerdns(DnsBase):
             )
         if name == 'txt':
             return txt_content(value)
+        if name == 'caa':
+            return caa_content(value)
         if name == 'cname':
             return fqdn(value)
         if value.startswith('$ip_'):
@@ -291,7 +297,7 @@ class Powerdns(DnsBase):
         zone = self._request('GET', f'/zones/{self.zone}').json()
         records = OrderedDict(
             (rtype, []) for rtype in
-            ('a', 'aaaa', 'cname', 'mx', 'ns', 'txt', 'srv')
+            ('a', 'aaaa', 'cname', 'mx', 'ns', 'txt', 'srv', 'caa')
         )
         for rrset in zone['rrsets']:
             rtype = rrset['type'].lower()

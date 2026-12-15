@@ -22,7 +22,8 @@ import httpx
 from desk import Worker
 from desk.plugin.base import Updater
 from desk.plugin.dns.dnsbase import (
-    DnsBase, DnsValidator, document_problems, from_fqdn, to_fqdn
+    DnsBase, DnsValidator, caa_content, caa_item, document_problems,
+    from_fqdn, to_fqdn
 )
 from desk.plugin.dns.powerdns import Powerdns, txt_content, txt_value
 from desk.utils import AttributeDict, CouchDBClient, ObjectDict
@@ -208,6 +209,30 @@ class DnsValidatorTestCase(unittest.TestCase):
             "'10 5 5060 sip.test.', nameserver answers nothing"
         ])
 
+    CAA_DOC = {
+        'domain': 'test', 'nameservers': ['ns1.localhost'],
+        'caa': [{'name': '@', 'flag': 0, 'tag': 'issue',
+                 'value': 'letsencrypt.org'}],
+    }
+
+    def test_a_caa_record_is_compared(self):
+        answers = {('test', 'CAA'): ['0 issue "letsencrypt.org"']}
+
+        self.assertTrue(
+            self.validator(doc=self.CAA_DOC, answers=answers).do_check()
+        )
+
+    def test_a_caa_record_with_another_issuer_is_named(self):
+        answers = {('test', 'CAA'): ['0 issue "other-ca.example"']}
+        validator = self.validator(doc=self.CAA_DOC, answers=answers)
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            "ns1.localhost CAA test: document has "
+            "'0 issue \"letsencrypt.org\"', nameserver answers "
+            "['0 issue \"other-ca.example\"']"
+        ])
+
     def test_a_nameserver_that_does_not_answer_is_reported_once(self):
         """A timeout used to end the whole run with a traceback."""
         validator = self.validator()
@@ -333,6 +358,14 @@ class DocumentProblemsTest(unittest.TestCase):
             txt=[{'name': '@', 'content': 'v=spf1 a mx -all'}],
         ), ['CNAME www.test.ch: a space in the name or value'])
 
+    def test_a_caa_record_is_not_a_problem_but_doubled_it_is(self):
+        caa = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'ca.example'}
+        self.assertEqual(self.problems(caa=[caa]), [])
+        self.assertEqual(
+            self.problems(caa=[caa, dict(caa)]),
+            ["CAA test.ch: '0 issue \"ca.example\"' is there twice"],
+        )
+
     def test_dns_check_reports_them_without_asking_the_nameserver(self):
         doc = {
             'domain': 'test', 'nameservers': [],
@@ -345,6 +378,25 @@ class DocumentProblemsTest(unittest.TestCase):
         self.assertEqual(validator.mismatches, [
             'document: CNAME gal.test: the name also has other records (A)'
         ])
+
+
+class CaaContentTest(unittest.TestCase):
+    def test_a_document_entry_becomes_master_file_content(self):
+        item = {'name': '@', 'flag': '0', 'tag': 'issue',
+                'value': 'letsencrypt.org'}
+        self.assertEqual(caa_content(item), '0 issue "letsencrypt.org"')
+
+    def test_content_from_powerdns_becomes_a_document_entry(self):
+        self.assertEqual(
+            caa_item('@', '0 issuewild "ca.example; account=1"'),
+            {'name': '@', 'flag': 0, 'tag': 'issuewild',
+             'value': 'ca.example; account=1'},
+        )
+
+    def test_the_pair_round_trips(self):
+        item = {'name': 'sub', 'flag': 128, 'tag': 'iodef',
+                'value': 'mailto:security@example.ch'}
+        self.assertEqual(caa_item('sub', caa_content(item)), item)
 
 
 class FqdnTestCase(unittest.TestCase):
@@ -720,6 +772,24 @@ class PowerdnsCreateTest(unittest.TestCase):
             f"_sip._tcp.{doc['domain']}.", f"_xmpp._tcp.{doc['domain']}.",
         })
 
+    def test_a_caa_record_is_written(self):
+        doc = merged_domain()
+        doc['caa'] = [{'name': '@', 'flag': 0, 'tag': 'issue',
+                       'value': 'letsencrypt.org'}]
+        api = PowerdnsApiStub()
+        with api.backend(doc) as pdns:
+            pdns.create()
+        caa = [
+            rrset for rrset in api.sent('POST')[0]['rrsets']
+            if rrset['type'] == 'CAA'
+        ]
+        self.assertEqual(len(caa), 1)
+        self.assertEqual(caa[0]['name'], f"{doc['domain']}.")
+        self.assertEqual(
+            [record['content'] for record in caa[0]['records']],
+            ['0 issue "letsencrypt.org"'],
+        )
+
     def test_cname_targets_are_absolute(self):
         self.assertEqual(self.rrsets[('blog.test.', 'CNAME')], ['www.test.'])
 
@@ -787,6 +857,23 @@ class PowerdnsCreateOnExistingZoneTest(unittest.TestCase):
             rrsets,
         )
 
+    def test_a_caa_record_the_document_does_not_list_is_deleted(self):
+        """CAA is a managed type now. Records made by hand with pdnsutil
+        have to be imported into the documents (dns-import-powerdns) before
+        a zone is rebuilt, or they go."""
+        zone = {'rrsets': [
+            {'name': 'test.', 'type': 'CAA', 'ttl': 3600,
+             'records': [{'content': '0 issue "letsencrypt.org"'}]},
+        ]}
+        api = PowerdnsApiStub(zone=zone, zones=['test.'])
+        with api.backend(doc=merged_domain()) as pdns:
+            pdns.create()
+
+        self.assertIn(
+            {'name': 'test.', 'type': 'CAA', 'changetype': 'DELETE'},
+            api.sent('PATCH')[0]['rrsets'],
+        )
+
     def test_the_zones_serial_is_kept(self):
         zone = {'rrsets': [
             {'name': 'test.', 'type': 'SOA', 'ttl': 3600,
@@ -829,6 +916,20 @@ class PowerdnsUpdateTest(unittest.TestCase):
 
         self.assertTrue(all(r['changetype'] == 'REPLACE' for r in rrsets))
         self.assertEqual(self.record_types(rrsets), {'A'})
+
+    def test_a_new_caa_record_reaches_the_zone(self):
+        caa = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'ca.example'}
+        doc = dict(merged_domain(), caa=[caa])
+        rrsets = self.rrsets_for(
+            {'update': {}, 'remove': {}, 'append': {'caa': [caa]}}, doc=doc,
+        )
+
+        self.assertEqual(self.record_types(rrsets), {'CAA'})
+        content = [
+            record['content'] for rrset in rrsets if rrset['type'] == 'CAA'
+            for record in rrset['records']
+        ]
+        self.assertEqual(content, ['0 issue "ca.example"'])
 
     def test_it_leaves_untouched_types_alone(self):
         rrsets = self.rrsets_for({

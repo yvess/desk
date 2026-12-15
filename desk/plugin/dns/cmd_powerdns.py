@@ -2,7 +2,8 @@ import httpx
 
 from desk.command import SettingsCommand, SettingsCommandDb
 from desk.utils import AttributeDict, get_map_doc
-from desk.plugin.dns.dnsbase import DnsValidator
+from desk.plugin.dns.dnsbase import DnsValidator, caa_item, from_fqdn
+from desk.utils import encode_json
 from desk.plugin.dns.powerdns import Powerdns
 from desk.plugin.base import MergedDoc
 
@@ -135,6 +136,80 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
             self._rebuild(self.settings.target)
         else:
             return self._rebuild_all()
+
+
+class PowerdnsImportCommand(SettingsCommandDb):
+    """Take over what was entered into PowerDNS by hand.
+
+    CAA records were added with pdnsutil before desk knew the type. Now that
+    the worker manages CAA, a record the document does not list is deleted on
+    the next rebuild of the zone, so the documents have to learn them first.
+    Run once where the PowerDNS API is, in the dns container of one
+    nameserver.
+    """
+
+    def setup_parser(self, subparsers, config_parser):
+        import_parser = subparsers.add_parser(
+            'dns-import-powerdns',
+            help="""copy hand-made CAA records from PowerDNS into the
+                 domain documents""",
+            description="""Reads the CAA records of every zone that has a
+            domain document and reports where the document differs. Changes
+            nothing unless --write is given."""
+        )
+        import_parser.add_argument(
+            *config_parser['args'], **config_parser['kwargs']
+        )
+        import_parser.add_argument(
+            "-w", "--write", dest="write",
+            action="store_true", default=False,
+            help="""write the records into the documents""",
+        )
+        return import_parser
+
+    def _caa_in_zone(self, pdns, domain):
+        zone = pdns._request('GET', f'/zones/{domain}.').json()
+        items = [
+            caa_item(
+                from_fqdn(rrset['name'].rstrip('.'), domain),
+                record['content'],
+            )
+            for rrset in zone['rrsets'] if rrset['type'] == 'CAA'
+            for record in rrset['records']
+        ]
+        return sorted(items, key=lambda item: (item['name'], item['tag']))
+
+    def run(self):
+        changed = 0
+        with Powerdns(self.settings) as pdns:
+            zones = set(pdns.get_domains())
+            for row in self.db.view("domain_by_name", include_docs=True):
+                # the document as stored, not merged with its template: this
+                # is written back
+                doc = row['doc']
+                domain = doc['domain']
+                if domain not in zones:
+                    continue
+                items = self._caa_in_zone(pdns, domain)
+                if items == doc.get('caa', []):
+                    continue
+                changed += 1
+                for item in items:
+                    print(
+                        f"{domain}: CAA {item['name']} {item['flag']} "
+                        f"{item['tag']} {item['value']}"
+                    )
+                if not items:
+                    print(f"{domain}: document lists CAA, PowerDNS has none")
+                if self.settings.write:
+                    doc['caa'] = items
+                    self.db.put(
+                        url=doc['_id'], content=encode_json(doc)
+                    ).raise_for_status()
+        if self.settings.write:
+            print(f"{changed} documents updated")
+        else:
+            print(f"{changed} documents differ; --write updates them")
 
 
 class DnsCheckCommand(SettingsCommandDb):

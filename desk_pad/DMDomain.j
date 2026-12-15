@@ -81,6 +81,20 @@
 }
 @end
 
+@implementation DMDomainCaa : COSubItem
+{
+    CPString name @accessors;
+    CPNumber flag @accessors;
+    CPString tag @accessors;
+    CPString value @accessors;
+}
+
+- (CPString)objectValueForOutlineColumn:(CPString)aTableColumn
+{
+  return [CPString stringWithFormat:@"%@ : %@ %@ %@", name, flag, tag, value];
+}
+@end
+
 @implementation DMDomain : COResource
 {
     CPString coId          @accessors;
@@ -109,6 +123,7 @@
     COItemsParent mx       @accessors(readonly);
     COItemsParent txt      @accessors(readonly);
     COItemsParent srv      @accessors(readonly);
+    COItemsParent caa      @accessors(readonly);
 }
 
 - (CPString)nameIdentifierString
@@ -145,12 +160,14 @@
         mx_items = [[self mx] items],
         txt_items = [[self txt] items],
         srv_items = [[self srv] items],
+        caa_items = [[self caa] items],
         a_array = [],
         aaaa_array = [],
         cname_array = [],
         mx_array = [],
         txt_array = [],
-        srv_array = [];
+        srv_array = [],
+        caa_array = [];
 
     function createCompare(sortkey) {
         var compare = function (x, y) {
@@ -205,9 +222,14 @@
     }];
     srv_array.sort(createCompare('name'));
 
+    [caa_items enumerateObjectsUsingBlock:function(item) {
+        caa_array.push([item JSONFromObject]);
+    }];
+    caa_array.sort(createCompare('name'));
+
     // A space before or after a name or value is never meant. The edit field
     // does not show it, so it used to be saved back unseen.
-    [a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array].forEach(
+    [a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array, caa_array].forEach(
         function(records) {
             records.forEach(function(record) {
                 for (var key in record)
@@ -221,9 +243,9 @@
 
     var json = {},
         couchKeys = ["_id", "_rev", "_attachments", "version", "active_rev", "prev_active_rev", "state","domain", "nameservers", "hostmaster", "refresh",
-                     "retry", "expire", "ttl", "client_id", "template_id", "a", "aaaa", "cname", "mx", "txt", "srv"],
+                     "retry", "expire", "ttl", "client_id", "template_id", "a", "aaaa", "cname", "mx", "txt", "srv", "caa"],
         cappuccinoValues = [coId, coRev, coAttachments, version, activeRev, prevActiveRev, state, domain, nameservers_array, hostmaster, refresh,
-                            retry, expire, ttl, clientId, templateId, a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array];
+                            retry, expire, ttl, clientId, templateId, a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array, caa_array];
 
     for (var i = 0; i < couchKeys.length; i++)
     {
@@ -276,6 +298,9 @@
     (json.mx || []).forEach(function(r) { records.push(["MX", zone, r.host]); });
     (json.txt || []).forEach(function(r) { records.push(["TXT", inZone(r.name), r.content]); });
     (json.srv || []).forEach(function(r) { records.push(["SRV", srvName(r.name), r.targethost]); });
+    (json.caa || []).forEach(function(r) {
+        records.push(["CAA", inZone(r.name), r.flag + " " + r.tag + " \"" + r.value + "\""]);
+    });
 
     var seen = {},
         typesAt = {};
@@ -285,7 +310,7 @@
             value = text(record[2]),
             label = type + " " + name,
             key = [type, name, value].join("|");
-        if (name.indexOf(" ") >= 0 || (type != "TXT" && value.indexOf(" ") >= 0))
+        if (name.indexOf(" ") >= 0 || (type != "TXT" && type != "CAA" && value.indexOf(" ") >= 0))
             problems.push(label + ": a space in the name or value");
         if (name != zone && name.slice(-zone.length - 1) != "." + zone)
             problems.push(label + ": name is outside the zone");
@@ -329,6 +354,7 @@
         mx = [[COItemsParent alloc] initWithLabel: @"MX"];
         txt = [[COItemsParent alloc] initWithLabel: @"TXT"];
         srv = [[COItemsParent alloc] initWithLabel: @"SRV"];
+        caa = [[COItemsParent alloc] initWithLabel: @"CAA"];
         [self setVersion:1];
     }
     return self;

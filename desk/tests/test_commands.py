@@ -21,6 +21,7 @@ from desk.command import FileDesignDocsLoader, InstallDbCommand
 from desk.command import InstallWorkerCommand, MigrateCommand
 from desk.plugin.base import MergedDoc
 from desk.plugin.dns.cmd_powerdns import DnsCheckCommand
+from desk.plugin.dns.cmd_powerdns import PowerdnsImportCommand
 from desk.plugin.dns.cmd_powerdns import PowerdnsRebuildCommand
 from desk.plugin.dns.powerdns import Powerdns
 from desk.plugin.invoice.cmd import CreateInvoicesCommand
@@ -282,6 +283,8 @@ class PowerdnsApiStub:
         self.requests = []
         # answer every write with this status and reason, when set
         self.refuse = None
+        # what a GET of any zone answers
+        self.rrsets = []
 
     def handler(self, request):
         body = json.loads(request.content) if request.content else None
@@ -293,7 +296,7 @@ class PowerdnsApiStub:
                 200, json=[{'name': name} for name in self.zones]
             )
         if request.method == 'GET':
-            return httpx.Response(200, json={'rrsets': []})
+            return httpx.Response(200, json={'rrsets': self.rrsets})
         if request.method == 'POST':
             return httpx.Response(201, json={'name': 'test.ch.'})
         return httpx.Response(204)
@@ -480,6 +483,76 @@ class PowerdnsRebuildCommandTestCase(unittest.TestCase):
             self.rebuild('nosuch.ch')
         self.assertIn('nosuch.ch', str(raised.exception))
         self.assertEqual(self.pdns_api.requests, [])
+
+
+class PowerdnsImportCommandTestCase(unittest.TestCase):
+    """dns-import-powerdns -- CAA records made by hand reach the documents."""
+
+    CAA = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'letsencrypt.org'}
+
+    def run_command(self, write=False, doc_caa=None, zones=('test.ch.',)):
+        doc = {'_id': 'domain-test-ch', '_rev': '3-c', 'type': 'domain',
+               'domain': 'test.ch', 'state': 'active'}
+        if doc_caa is not None:
+            doc['caa'] = doc_caa
+        self.couch = CouchStub(views={'domain_by_name': [
+            {'id': 'domain-test-ch', 'key': 'test.ch', 'doc': doc},
+        ]})
+        api = PowerdnsApiStub(zones=zones)
+        api.rrsets = [
+            {'name': 'test.ch.', 'type': 'A', 'ttl': 3600,
+             'records': [{'content': '1.2.3.4'}]},
+            {'name': 'test.ch.', 'type': 'CAA', 'ttl': 300,
+             'records': [{'content': '0 issue "letsencrypt.org"'}]},
+        ]
+        self.api = api
+        command = PowerdnsImportCommand()
+        command.set_settings(settings(
+            powerdns_api_url='http://ns1:8081', powerdns_api_key='devkey',
+            write=write,
+        ))
+        command.db.close()
+        command.db = self.couch.client()
+        self.addCleanup(command.db.close)
+        self.output = io.StringIO()
+        with patch('desk.plugin.dns.cmd_powerdns.Powerdns', api.backend):
+            with redirect_stdout(self.output):
+                command.run()
+
+    def test_without_write_it_only_reports(self):
+        self.run_command()
+
+        self.assertEqual(self.couch.written(), [])
+        self.assertIn(
+            'test.ch: CAA @ 0 issue letsencrypt.org', self.output.getvalue()
+        )
+        self.assertIn('1 documents differ', self.output.getvalue())
+
+    def test_write_puts_the_records_into_the_document(self):
+        self.run_command(write=True)
+
+        written, = self.couch.written()
+        self.assertEqual(written['caa'], [self.CAA])
+        # the rest of the stored document is untouched
+        self.assertEqual(written['_rev'], '3-c')
+        self.assertEqual(written['state'], 'active')
+        self.assertIn('1 documents updated', self.output.getvalue())
+
+    def test_a_document_that_already_lists_them_is_left_alone(self):
+        self.run_command(write=True, doc_caa=[self.CAA])
+
+        self.assertEqual(self.couch.written(), [])
+        self.assertIn('0 documents updated', self.output.getvalue())
+
+    def test_powerdns_is_never_written(self):
+        self.run_command(write=True)
+
+        self.assertEqual(set(self.api.methods()), {'GET'})
+
+    def test_a_domain_without_a_zone_is_skipped(self):
+        self.run_command(write=True, zones=())
+
+        self.assertEqual(self.couch.written(), [])
 
 
 class QueryServicesTestCase(unittest.TestCase):

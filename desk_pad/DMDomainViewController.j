@@ -81,6 +81,9 @@
     case @"SRV":
         [self addDomainSrv];
         break;
+    case @"CAA":
+        [self addDomainCaa];
+        break;
     }
 }
 
@@ -139,6 +142,47 @@
     [domainOutline reloadData];
 }
 
+- (void)addDomainCaa
+{
+    [[[[self currentDomain] caa] items] addObject:[[DMDomainCaa alloc]
+        initWithJSObject:{
+            "name": "@",
+            "flag": 0,
+            "tag": "issue",
+            "value": "letsencrypt.org" }
+        ]];
+    [[domainOutline delegate] setLookupForDomainEntries];
+    [domainOutline reloadData];
+}
+
+// The popover view for a CAA record. The other record types have theirs in
+// DomainView.cib; this one is built here so the cib does not have to be
+// regenerated. The outline controller fills each field by its placeholder.
+- (CPView)viewDomainCaa
+{
+    var view = [[CPView alloc] initWithFrame:CGRectMake(0, 0, 330, 215)],
+        rows = [[@"name", @"- \"@\" for main domain name"],
+                [@"flag", @"- 0, or 128 for critical"],
+                [@"tag", @"- issue, issuewild or iodef"],
+                [@"value", @"- e.g. \"letsencrypt.org\""]];
+    rows.forEach(function(row, index) {
+        var y = 16 + index * 48,
+            label = [[CPTextField alloc] initWithFrame:CGRectMake(14, y + 6, 60, 20)],
+            field = [CPTextField textFieldWithStringValue:@"" placeholder:row[0] width:230],
+            hint = [[CPTextField alloc] initWithFrame:CGRectMake(84, y + 28, 230, 18)];
+        // labels with an explicit frame: the popover shows a copy of this
+        // view, and a size-to-fit label comes out of the copy empty
+        [label setStringValue:row[0]];
+        [label setAlignment:CPRightTextAlignment];
+        [hint setStringValue:row[1]];
+        [field setFrameOrigin:CGPointMake(80, y)];
+        [view addSubview:label];
+        [view addSubview:field];
+        [view addSubview:hint];
+    });
+    return view;
+}
+
 - (void)showTpl:(id)sender
 {
     var coId = [[[tplForDomainPopUp selectedItem] representedObject] coId];
@@ -194,7 +238,8 @@
             @"DMDomainCname":viewDomainCname,
             @"DMDomainMx":viewDomainMx,
             @"DMDomainTxt":viewDomainTxt,
-            @"DMDomainSrv":viewDomainSrv
+            @"DMDomainSrv":viewDomainSrv,
+            @"DMDomainCaa":[self viewDomainCaa]
         }];
     [domainOutline setDelegate:domainOutlineController];
     [domainOutline setDataSource:domainOutlineController];
@@ -255,6 +300,7 @@
     if (last != nil)
         [self updateDomainOutline:[self lastSelectedObject]];
 
+    [recordPopUp addItemWithTitle:@"CAA"];
     [recordPopUp selectItemWithTitle:@"A"];
     [addRecordButton setAction:@selector(addRecord:)];
     [addRecordButton setTarget:self];

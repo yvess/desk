@@ -61,8 +61,9 @@ class DnsValidator(object):
                 answers.append(
                     ''.join(part.decode() for part in answer.strings)
                 )
-            elif record_type == 'SRV':
-                # "priority weight port target.", one value to compare
+            elif record_type in ('SRV', 'CAA'):
+                # the whole record as one value: "priority weight port
+                # target." and 'flag tag "value"'
                 answers.append(answer.to_text())
             else:
                 answers.append(str(getattr(answer, answer_attr)))
@@ -120,6 +121,18 @@ class DnsValidator(object):
                     f"{expected!r}, nameserver answers {answers or 'nothing'}"
                 )
 
+    def _validate_caa(self):
+        for item in self.doc.get('caa', []):
+            name = to_fqdn(item['name'], self.domain)
+            expected = caa_content(item)
+            answers = self._answers(name, 'CAA', None)
+            self.valid.append(expected in answers)
+            if expected not in answers:
+                self.mismatches.append(
+                    f"{self.nameserver} CAA {name}: document has "
+                    f"{expected!r}, nameserver answers {answers or 'nothing'}"
+                )
+
     def _unreachable(self, ns, reason):
         self.unreachable.add(ns)
         self.valid.append(False)
@@ -152,11 +165,27 @@ class DnsValidator(object):
                 # the content of each TXT record, asked for at its own name
                 self._validate('TXT', 'content', q_key='name')
                 self._validate_srv()
+                self._validate_caa()
             except dns.exception.Timeout:
                 self._unreachable(ns, 'timeout')
             except OSError as error:
                 self._unreachable(ns, error)
         return self._checked()
+
+
+def caa_content(item):
+    """A CAA record as PowerDNS and dnspython write it: 0 issue "ca.example"."""
+    value = str(item['value']).replace('\\', '\\\\').replace('"', '\\"')
+    return f"{int(item['flag'])} {item['tag']} \"{value}\""
+
+
+def caa_item(name, content):
+    """The inverse: master-file CAA content as a document entry."""
+    flag, tag, value = content.split(' ', 2)
+    return {
+        'name': name, 'flag': int(flag), 'tag': tag,
+        'value': txt_value(value) if value.startswith('"') else value,
+    }
 
 
 def txt_value(content):
@@ -234,11 +263,15 @@ def document_problems(doc, lookup_map=None):
         records.append(
             ('SRV', srv_fqdn(item['name'], domain), item['targethost'])
         )
+    for item in doc.get('caa', []):
+        records.append(
+            ('CAA', to_fqdn(item['name'], domain), caa_content(item))
+        )
 
     seen = set()
     for rtype, name, value in records:
         value = str(lookup_map.get(value, value))
-        if ' ' in name or (rtype != 'TXT' and ' ' in value):
+        if ' ' in name or (rtype not in ('TXT', 'CAA') and ' ' in value):
             problems.append(f"{rtype} {name}: a space in the name or value")
         if name != domain and not name.endswith(f'.{domain}'):
             problems.append(f"{rtype} {name}: name is outside the zone")
@@ -323,6 +356,12 @@ class DnsBase(object, metaclass=abc.ABCMeta):
             'key_id': 'name',
             'key_trans': srv_fqdn,
             'value_id': 'priority,weight,port,targethost'
+        },
+        {
+            'name': 'caa',
+            'key_id': 'name',
+            'key_trans': to_fqdn,
+            'value_id': 'flag,tag,value'
         }
     ]
     map_doc_id = 'map-ips'
