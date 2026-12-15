@@ -391,13 +391,13 @@ cp etc_prod/dnsa/etc/powerdns/pdns.d/pdns.local.conf \
 cat etc_prod/dnsa/etc/powerdns/pdns.d/pdns.prod.conf
 ```
 
-> **Pitfall.** Do not mount your own file over the image's
-> `pdns.d/pdns.local.conf`. `pdns-init` fills in the database path and the API
-> key only while that file still carries its placeholders; with yours mounted
-> over it, it skips all of `pdns.d`, and PowerDNS starts with a literal
-> `-PDNS_DATA-/pdns_-HOSTNAME-.sqlite3` and no API key. A file with another name
-> that sorts later, like `pdns.prod.conf`, overrides single settings and leaves
-> the templating alone.
+> **Pitfall.** Up to image `0.6.0`, do not mount your own file over the
+> image's `pdns.d/pdns.local.conf`: `pdns-init` then skipped all of `pdns.d`,
+> and PowerDNS started with a literal `-PDNS_DATA-/pdns_-HOSTNAME-.sqlite3` and
+> no API key. From `0.6.1` each file is filled in on its own, and the container
+> refuses to start while a placeholder is left. A file with another name that
+> sorts later, like `pdns.prod.conf`, is still the simpler way: it overrides
+> single settings and leaves the image's files alone.
 
 Two mounts from the old stack go away entirely: a `cont-init.d/10-pdns-check`
 script (the old image's s6 v2 init; `pdns-init` does that job now) and any file
@@ -446,7 +446,7 @@ F=/data/pdns_$NS1.sqlite3
 S=/etc/powerdns/powerdns-upgrade-4.x-to-5.0.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
-  yvess/desk-dns:0.6.0-pdns5.1.7 \
+  yvess/desk-dns:0.6.1-pdns5.1.7 \
   sh -c "cp $F $F.bak && sqlite3 $F < $S && echo upgraded"
 ```
 
@@ -455,24 +455,12 @@ It ends with `upgraded`. Without this PowerDNS 5.0 crash-loops on
 `SOA-EDIT-API = DEFAULT` row, without which its serial would never move again —
 see the [PowerDNS runbook](runbook-powerdns-4.x-to-5.0.md) for what it changes.
 
-**docker** — quote the TXT records the old worker wrote without quotes. The
-script comes from the checkout, mounted at `/opt/app`:
-
-```bash
-Q=/opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
-docker run --rm --entrypoint "" \
-  -v $DESK/var/powerdns:/data \
-  -v $DESK/src:/opt/app \
-  yvess/desk-dns:0.6.0-pdns5.1.7 \
-  sh -c "sqlite3 $F < $Q && echo quoted"
-```
-
-> **Pitfall.** This one is easy to skip, because nothing looks wrong without
-> it: PowerDNS 5.0 still answers DNS queries for an unquoted TXT record. Its
-> API, however, answers 500 for the whole zone (`Data field in DNS should start
-> with quote`), and the worker reads a zone through the API before every
-> change — so every zone with such a record can no longer be updated. The
-> per-zone check below is what catches it.
+The same script quotes the TXT records the old worker wrote without quotes.
+PowerDNS 5.0 still answers DNS queries for an unquoted TXT record, but its API
+answers 500 for the whole zone (`Data field in DNS should start with quote`),
+and the worker reads a zone through the API before every change — so a zone
+with such a record could no longer be updated. Up to image `0.6.0` this was a
+separate script, `powerdns-quote-txt.sql`.
 
 **docker** — deploy:
 
@@ -548,14 +536,8 @@ F=/data/pdns_$NS2.sqlite3
 S=/etc/powerdns/powerdns-upgrade-4.x-to-5.0.sql
 docker run --rm --entrypoint "" \
   -v $DESK/var/powerdns:/data \
-  yvess/desk-dns:0.6.0-pdns5.1.7 \
+  yvess/desk-dns:0.6.1-pdns5.1.7 \
   sh -c "cp $F $F.bak && sqlite3 $F < $S && echo upgraded"
-Q=/opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
-docker run --rm --entrypoint "" \
-  -v $DESK/var/powerdns:/data \
-  -v $DESK/src:/opt/app \
-  yvess/desk-dns:0.6.0-pdns5.1.7 \
-  sh -c "sqlite3 $F < $Q && echo quoted"
 cd $DESK
 docker stack deploy -c docker-compose.yml \
   -c docker-compose.deploy.yml $STACK
@@ -609,11 +591,13 @@ when the document is saved. `./dworker dns-check <domain>` rechecks one zone.
 > `extra_hosts`. Make sure they are the current public addresses — a stale one
 > makes every zone look wrong on that nameserver.
 
-> **Do not repair zones with `./dworker dns-rebuild-powerdns` without a domain
-> argument** if the PowerDNS database holds anything that is not in CouchDB —
-> DNSSEC keys, CAA records, zones added by hand. Without a domain it deletes
-> every zone first, and those with them. With a domain it patches that zone in
-> place and leaves such data alone, as a normal update does.
+> **`./dworker dns-rebuild-powerdns --only-delete` deletes every zone**, and
+> with them what is only in the PowerDNS database: DNSSEC keys, CAA records,
+> zones added by hand. Without that flag the command patches in place — one
+> zone when given a domain, all of them (after asking) when not — and leaves
+> such data alone, as a normal update does. It has to run where the PowerDNS
+> API is, in the dns container. There, `./dworker dns-check` also lists zones
+> PowerDNS holds that have no active document.
 
 ### 11. Frontend
 
@@ -781,7 +765,7 @@ That job moves to nginx.
 
 **`dnsa` / `dnsb` / `foreman`**
 
-- Images `yvess/desk-dns:0.6.0-pdns5.1.7` and `yvess/desk-worker:0.5.0`. They are
+- Images `yvess/desk-dns:0.6.1-pdns5.1.7` and `yvess/desk-worker:0.5.0`. They are
   independent of each other, so a PowerDNS update rebuilds only `desk-dns` (see
   the PowerDNS runbook, *Updating PowerDNS itself*).
 - New environment: `COUCHDB_HOST` / `COUCHDB_PORT` replace the link name,
@@ -826,7 +810,7 @@ services:
       retries: 20
 
   dnsa:
-    image: yvess/desk-dns:0.6.0-pdns5.1.7
+    image: yvess/desk-dns:0.6.1-pdns5.1.7
     hostname: ns1.example.ch
     environment:
       TERM: xterm-256color
@@ -944,7 +928,7 @@ networks:
 ```yaml
 services:
   dnsb:
-    image: yvess/desk-dns:0.6.0-pdns5.1.7
+    image: yvess/desk-dns:0.6.1-pdns5.1.7
     hostname: ns2.example.ch
     environment:
       TERM: xterm-256color

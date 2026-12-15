@@ -7,7 +7,7 @@ being upgraded.
 
 Verified against `yvess/desk-dns:0.4.0` (pdns 5.0.7) with a database built from
 the pre-upgrade 2014 schema. The gsqlite3 schema is the same in 5.0 and 5.1
-(`yvess/desk-dns:0.6.0-pdns5.1.7`, pdns 5.1.7), so nothing here changes for 5.1.
+(`yvess/desk-dns:0.6.1-pdns5.1.7`, pdns 5.1.7), so nothing here changes for 5.1.
 
 The worker no longer writes PowerDNS's database, but PowerDNS still stores zones
 in it, and 5.0 will not start on a 4.x-era schema:
@@ -24,6 +24,11 @@ described at the end does not get in the way), from `desk/`:
 ```bash
 docker compose run --rm -e START_PDNS=NO dnsa sh    # then again for dnsb
 ```
+
+On a swarm there is no `docker compose run`. Run the script with a plain
+`docker run --entrypoint ""` against the database directory instead; the
+[upgrade guide](upgrade-master-to-python3.md) has that form in its PowerDNS
+step.
 
 Inside that shell, `hostname` is the container's (`ns1.localhost`), which is
 what the database file is named after:
@@ -59,18 +64,11 @@ Run it once. SQLite has no `ADD COLUMN IF NOT EXISTS`, so a second run reports
 `duplicate column name: options` and carries on through the rest; that message is
 how you can tell a database was already upgraded.
 
-**Quote the old TXT records too.** The Python 2 worker wrote TXT content
+**It quotes the old TXT records too.** The Python 2 worker wrote TXT content
 without quotes. PowerDNS 5.0 still answers DNS queries for such a record, but
 its API answers 500 for the whole zone, and the worker reads a zone through the
-API before every change. `powerdns-quote-txt.sql`, next to the upgrade script in
-the repository (`desk/docker/dns/etc/powerdns/`), fixes them; run it right after
-the schema upgrade, with pdns still stopped. In the shell from above, where the
-repository is mounted at `/opt/app`:
-
-```bash
-sqlite3 /var/services/powerdns/pdns_$(hostname).sqlite3 \
-    < /opt/app/desk/docker/dns/etc/powerdns/powerdns-quote-txt.sql
-```
+API before every change. The last statement of the script fixes them. Up to
+image `0.6.0` that was a separate `powerdns-quote-txt.sql`, run right after.
 
 Migrating this way keeps the existing serials, which is what secondaries
 transferring from the host depend on.
@@ -118,5 +116,5 @@ cd desk
 Raise `DNS_VERSION` in `desk/taskfile.sh` and set `PDNS_VERSION` to what the new
 image contains (`docker run --rm --entrypoint "" <image> pdns_server --version`).
 The tag carries both, `<image version>-pdns<pdns version>`, for example
-`yvess/desk-dns:0.6.0-pdns5.1.7`; use the same tag in `docker-compose.yml`. If the packaged pdns crossed a schema version,
+`yvess/desk-dns:0.6.1-pdns5.1.7`; use the same tag in `docker-compose.yml`. If the packaged pdns crossed a schema version,
 this runbook applies again on the first start.

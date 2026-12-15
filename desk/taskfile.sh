@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 WORKER_VERSION=0.5.0
 # the dns image tag carries both versions: the image's own, and the PowerDNS
 # it contains (`pdns_server --version` in the built image)
-DNS_VERSION=0.6.0
+DNS_VERSION=0.6.1
 PDNS_VERSION=5.1.7
 DNS_TAG="${DNS_VERSION}-pdns${PDNS_VERSION}"
 REGISTRY=yvess

@@ -1,4 +1,4 @@
-import sys
+import httpx
 
 from desk.command import SettingsCommand, SettingsCommandDb
 from desk.utils import AttributeDict, get_map_doc
@@ -56,13 +56,15 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
 
         rebuild_powerdns_parser.add_argument(
             "target", default=None, nargs="?",
-            help="name of the domain to process, or nothing for all domains (needs confirmation)",
+            help="""name of the domain to process, or nothing for all
+                 domains (asks first; zones are patched in place)""",
         )
 
         rebuild_powerdns_parser.add_argument(
             "-d", "--only-delete", dest="only_delete",
             action="store_true", default=False,
-            help="""only delete all domains, no recreate"""
+            help="""delete every zone and what is only in PowerDNS
+                 (DNSSEC keys, CAA records), no rebuild; asks first"""
         )
 
         return rebuild_powerdns_parser
@@ -78,8 +80,49 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
         # SOA serial keeps climbing instead of restarting
         self.pdns.create()
 
+    def _delete_all(self):
+        zones = self.pdns.get_domains()
+        print(
+            f"Delete all {len(zones)} zones from PowerDNS? Everything that is"
+            " only in PowerDNS goes with them: DNSSEC keys, and records of"
+            " types desk does not manage (CAA)."
+        )
+        if input("yes/no: ").lower() != 'yes':
+            return
+        self.pdns.del_domains()
+        print(f"{len(zones)} zones deleted")
+
+    def _rebuild_all(self):
+        domains = [row['key'] for row in self.db.view("domain_by_name")]
+        zones = self.pdns.get_domains()
+        print(
+            f"Rebuild all {len(domains)} domains? Each zone is patched in"
+            " place: DNSSEC keys and records of types desk does not manage"
+            " (CAA) stay."
+        )
+        if input("yes/no: ").lower() != 'yes':
+            return
+        failed = []
+        for domain in domains:
+            # one zone PowerDNS refuses must not stop the other eighty
+            try:
+                self._rebuild(domain)
+            except (httpx.HTTPError, ValueError) as error:
+                print(f"FAIL {domain}: {error}")
+                failed.append(domain)
+            else:
+                print(f"ok   {domain}")
+        # patching in place leaves these where they are; say so
+        for zone in sorted(set(zones) - set(domains)):
+            print(f"no document, zone left as it is: {zone}")
+        print(f"{len(domains) - len(failed)}/{len(domains)} zones rebuilt")
+        # worker.py turns a False into exit status 1
+        return not failed
+
     def run(self):
         self.pdns = Powerdns(self.settings)
+        if self.settings.only_delete and not self.settings.target:
+            return self._delete_all()
         # a rebuild without the map would fail on the first `$ip_` value
         map_doc = get_map_doc(self.db, self.pdns.map_doc_id)
         if map_doc is None:
@@ -88,22 +131,10 @@ class PowerdnsRebuildCommand(SettingsCommandDb):
             )
         self.pdns.set_lookup_map(map_doc)
 
-        domains = [
-            row['key'] for row in self.db.view("domain_by_name")
-        ]
         if self.settings.target:
             self._rebuild(self.settings.target)
         else:
-            sys.stdout.write("Do you really want to procced and rebuild all domains? yes/no: ")
-            choice = input().lower()
-            if choice == 'yes':
-                self.pdns.del_domains()
-                if not self.settings.only_delete:
-                    for domain in domains:
-                        print("adding:", domain)
-                        self._rebuild(domain)
-                else:
-                    print("only deletion of data was requestd")
+            return self._rebuild_all()
 
 
 class DnsCheckCommand(SettingsCommandDb):
@@ -148,6 +179,7 @@ class DnsCheckCommand(SettingsCommandDb):
             row['key'] for row in self.db.view("domain_by_name")
         ]
         failed = []
+        unreachable = set()
         for domain in domains:
             rows = self.db.view(
                 "domain_by_name", include_docs=True, key=domain
@@ -158,7 +190,8 @@ class DnsCheckCommand(SettingsCommandDb):
                 )
             doc = MergedDoc(self.db, AttributeDict(rows[0]['doc'])).doc
             validator = DnsValidator(
-                doc, lookup=lookup, lookup_map=lookup_map
+                doc, lookup=lookup, lookup_map=lookup_map,
+                unreachable=unreachable,
             )
             valid = validator.do_check()
             print(f"{'ok  ' if valid else 'FAIL'} {domain}")
@@ -167,5 +200,15 @@ class DnsCheckCommand(SettingsCommandDb):
             if not valid:
                 failed.append(domain)
         print(f"{len(domains) - len(failed)}/{len(domains)} zones match")
+        orphans = []
+        # Only where the PowerDNS API is configured, which is on the
+        # nameserver itself: DNS cannot list the zones a server holds. A
+        # domain deleted in desk whose zone stayed is found this way.
+        if (not self.settings.target
+                and getattr(self.settings, 'powerdns_api_url', None)):
+            with Powerdns(self.settings) as pdns:
+                orphans = sorted(set(pdns.get_domains()) - set(domains))
+            for zone in orphans:
+                print(f"FAIL {zone}: zone in this PowerDNS, no active document")
         # worker.py turns a False into exit status 1
-        return not failed
+        return not failed and not orphans

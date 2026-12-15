@@ -16,6 +16,14 @@
 -- and carries on through the rest, which is harmless -- that message is how you
 -- can tell the database was already upgraded.
 --
+-- It also quotes the TXT records the Python 2 worker wrote without quotes (at
+-- the end of this file). Content with a quote or backslash inside would need
+-- escaping first; check before running:
+--
+--   SELECT count(*) FROM records
+--    WHERE type = 'TXT' AND content NOT LIKE '"%'
+--      AND (content LIKE '%"%' OR content LIKE '%\%');
+--
 -- Not touched: records.change_date, which 5.0 no longer reads. An extra column
 -- costs nothing, and dropping it would rewrite the whole table.
 
@@ -47,3 +55,28 @@ INSERT INTO domainmetadata (domain_id, kind, content)
   WHERE id NOT IN (
     SELECT domain_id FROM domainmetadata WHERE kind = 'SOA-EDIT-API'
   );
+
+-- Quote the TXT records the Python 2 worker wrote without quotes.
+--
+-- PowerDNS 5.0 still answers DNS queries for an unquoted TXT record, but its
+-- HTTP API answers 500 for the whole zone:
+--
+--   HTTP ISE for "/api/v1/servers/localhost/zones/example.ch.": ... Data field
+--   in DNS should start with quote (") at position 0 of 'v=spf1 ...
+--
+-- and the worker reads a zone through the API before every change, so no zone
+-- with such a record could be updated any more. This was a file of its own,
+-- and easy to leave out because nothing looks wrong without it.
+--
+-- A TXT string holds at most 255 characters, so longer content is split. Four
+-- strings cover 1020 characters. A second run changes nothing: only content
+-- that does not start with a quote is touched.
+UPDATE records SET content =
+    '"' || substr(content, 1, 255) || '"'
+    || CASE WHEN length(content) > 255
+            THEN ' "' || substr(content, 256, 255) || '"' ELSE '' END
+    || CASE WHEN length(content) > 510
+            THEN ' "' || substr(content, 511, 255) || '"' ELSE '' END
+    || CASE WHEN length(content) > 765
+            THEN ' "' || substr(content, 766, 255) || '"' ELSE '' END
+  WHERE type = 'TXT' AND content NOT LIKE '"%';

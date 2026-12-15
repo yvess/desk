@@ -11,14 +11,25 @@ mkdir -p "${PDNS_DATA}" "${PDNS_LOG}"
 # it registers the worker doc -- see the comment there.
 
 # CONFIGURE PDNS
-if grep -q "HOST_IP" "/etc/powerdns/pdns.d/pdns.local.conf"; then
-    echo "* configure pdns"
-    sed -i \
-        -e "s/-HOST_IP-/${HOST_IP}/" \
-        -e "s/-HOSTNAME-/${FQHOSTNAME}/" \
-        -e "s#-PDNS_DATA-#${PDNS_DATA}#" \
-        -e "s#-PDNS_API_KEY-#${PDNS_API_KEY}#" \
-        /etc/powerdns/pdns.d/*
+# Each file is filled in on its own placeholders. This used to hang on
+# pdns.local.conf alone: with an operator's file mounted over that one, none of
+# pdns.d was templated and pdns started on a literal -PDNS_DATA- path.
+for conf in /etc/powerdns/pdns.d/*; do
+    if grep -q -E -- '-(HOST_IP|HOSTNAME|PDNS_DATA|PDNS_API_KEY)-' "${conf}"; then
+        echo "* configure pdns: ${conf}"
+        sed -i \
+            -e "s/-HOST_IP-/${HOST_IP}/" \
+            -e "s/-HOSTNAME-/${FQHOSTNAME}/" \
+            -e "s#-PDNS_DATA-#${PDNS_DATA}#" \
+            -e "s#-PDNS_API_KEY-#${PDNS_API_KEY}#" \
+            "${conf}"
+    fi
+done
+# sed -i cannot replace a file that is itself a bind mount; stop here rather
+# than let pdns start on a placeholder
+if grep -l -E -- '-(HOST_IP|HOSTNAME|PDNS_DATA|PDNS_API_KEY)-' /etc/powerdns/pdns.d/*; then
+    echo "! placeholders left in the files above, not starting pdns"
+    exit 1
 fi
 
 # SETUP PDNS DATABASE
