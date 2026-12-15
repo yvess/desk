@@ -609,11 +609,13 @@ when the document is saved. `./dworker dns-check <domain>` rechecks one zone.
 > `extra_hosts`. Make sure they are the current public addresses — a stale one
 > makes every zone look wrong on that nameserver.
 
-> **Do not repair zones with `./dworker dns-rebuild-powerdns` without a domain
-> argument** if the PowerDNS database holds anything that is not in CouchDB —
-> DNSSEC keys, CAA records, zones added by hand. Without a domain it deletes
-> every zone first, and those with them. With a domain it patches that zone in
-> place and leaves such data alone, as a normal update does.
+> **`./dworker dns-rebuild-powerdns --only-delete` deletes every zone**, and
+> with them what is only in the PowerDNS database: DNSSEC keys, CAA records,
+> zones added by hand. Without that flag the command patches in place — one
+> zone when given a domain, all of them (after asking) when not — and leaves
+> such data alone, as a normal update does. It has to run where the PowerDNS
+> API is, in the dns container. There, `./dworker dns-check` also lists zones
+> PowerDNS holds that have no active document.
 
 ### 11. Frontend
 

@@ -15,10 +15,16 @@ DOC_TYPES = {
 }
 logging.basicConfig(
     format="%(asctime)s %(levelname)s:%(name)s: %(message)s",
-    level=logging.DEBUG,
+    # commands print what they have to say; `dworker run -v` raises this to
+    # INFO for the daemon (SettingsCommand.set_settings)
+    level=logging.WARNING,
     datefmt="%H:%M:%S",
     stream=sys.stderr,
 )
+# json_diff (imported above, through desk.plugin.base) calls basicConfig with
+# DEBUG at import, so the call above finds a handler in place and changes
+# nothing. Set the level outright.
+logging.getLogger().setLevel(logging.WARNING)
 logger = logging.getLogger("areq")
 logging.getLogger("chardet.charsetprober").disabled = True
 

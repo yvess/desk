@@ -175,6 +175,81 @@ class DnsValidatorTestCase(unittest.TestCase):
 
         self.assertFalse(validator.do_check())
 
+    SRV_DOC = {
+        'domain': 'test', 'nameservers': ['ns1.localhost'],
+        'srv': [{
+            'name': '_sip._tcp.test', 'priority': 10, 'weight': 5,
+            'port': 5060, 'targethost': 'sip.test',
+        }],
+    }
+
+    def test_an_srv_record_is_compared(self):
+        """SRV was not looked at; two broken ones went unreported."""
+        answers = {('_sip._tcp.test', 'SRV'): ['10 5 5060 sip.test.']}
+
+        self.assertTrue(
+            self.validator(doc=self.SRV_DOC, answers=answers).do_check()
+        )
+
+    def test_an_srv_name_without_the_zone_is_asked_for_inside_it(self):
+        doc = dict(self.SRV_DOC, srv=[
+            dict(self.SRV_DOC['srv'][0], name='_sip._tcp')
+        ])
+        answers = {('_sip._tcp.test', 'SRV'): ['10 5 5060 sip.test.']}
+
+        self.assertTrue(self.validator(doc=doc, answers=answers).do_check())
+
+    def test_a_missing_srv_record_is_named(self):
+        validator = self.validator(doc=self.SRV_DOC, answers={})
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            "ns1.localhost SRV _sip._tcp.test: document has "
+            "'10 5 5060 sip.test.', nameserver answers nothing"
+        ])
+
+    def test_a_nameserver_that_does_not_answer_is_reported_once(self):
+        """A timeout used to end the whole run with a traceback."""
+        validator = self.validator()
+
+        def timeout(name, record_type):
+            self.resolver.asked.append((name, record_type))
+            raise dns.resolver.LifetimeTimeout(timeout=5, errors=[])
+        self.resolver.resolve = timeout
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(
+            validator.mismatches,
+            ['ns1.localhost: no answer from the nameserver (timeout)'],
+        )
+        self.assertEqual(len(self.resolver.asked), 1)
+
+    def test_an_unreachable_nameserver_is_not_asked_again(self):
+        """dns-check shares the set between the zones' validators."""
+        resolver = StubResolver(self.ANSWERS)
+        validator = DnsValidator(
+            self.DOC, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=resolver, unreachable={'ns1.localhost'},
+        )
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(resolver.asked, [])
+        self.assertEqual(len(validator.mismatches), 1)
+
+    def test_a_nameserver_name_that_does_not_resolve_is_reported(self):
+        doc = dict(self.DOC, nameservers=['ns9.localhost'])
+        validator = self.validator(doc=doc)
+        with patch(
+            'desk.plugin.dns.dnsbase.gethostbyname',
+            side_effect=OSError('Name or service not known'),
+        ):
+            self.assertFalse(validator.do_check())
+
+        self.assertEqual(validator.mismatches, [
+            'ns9.localhost: no answer from the nameserver '
+            '(Name or service not known)'
+        ])
+
     def test_a_nameserver_without_an_override_is_looked_up(self):
         """`-n` overrides one nameserver; the others still resolve."""
         doc = dict(self.DOC, nameservers=['ns1.localhost', 'ns2.localhost'])
@@ -546,6 +621,27 @@ class PowerdnsCreateTest(unittest.TestCase):
 
     def test_a_map_variable_is_resolved(self):
         self.assertEqual(self.rrsets[('blog2.test.', 'A')], ['172.17.1.10'])
+
+    def test_an_srv_name_without_the_zone_gets_it(self):
+        """Written as it stood, the record landed outside the zone, and
+        PowerDNS 5 then refused every later change to that zone."""
+        doc = merged_domain()
+        doc['srv'] = [
+            {'name': '_sip._tcp', 'priority': 10, 'weight': 5,
+             'port': 5060, 'targethost': 'sip.test.tt'},
+            {'name': f"_xmpp._tcp.{doc['domain']}", 'priority': 10,
+             'weight': 5, 'port': 5222, 'targethost': 'xmpp.test.tt'},
+        ]
+        api = PowerdnsApiStub()
+        with api.backend(doc) as pdns:
+            pdns.create()
+        names = {
+            rrset['name'] for rrset in api.sent('POST')[0]['rrsets']
+            if rrset['type'] == 'SRV'
+        }
+        self.assertEqual(names, {
+            f"_sip._tcp.{doc['domain']}.", f"_xmpp._tcp.{doc['domain']}.",
+        })
 
     def test_cname_targets_are_absolute(self):
         self.assertEqual(self.rrsets[('blog.test.', 'CNAME')], ['www.test.'])

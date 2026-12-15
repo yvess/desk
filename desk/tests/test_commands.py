@@ -280,10 +280,14 @@ class PowerdnsApiStub:
     def __init__(self, zones=()):
         self.zones = list(zones)
         self.requests = []
+        # answer every write with this status and reason, when set
+        self.refuse = None
 
     def handler(self, request):
         body = json.loads(request.content) if request.content else None
         self.requests.append((request.method, request.url.path, body))
+        if self.refuse and request.method in ('POST', 'PATCH'):
+            return httpx.Response(422, json={'error': self.refuse})
         if request.method == 'GET' and request.url.path.endswith('/zones'):
             return httpx.Response(
                 200, json=[{'name': name} for name in self.zones]
@@ -379,15 +383,78 @@ class PowerdnsRebuildCommandTestCase(unittest.TestCase):
             self.rrsets('PATCH')[('www.test.ch.', 'A')], ['1.2.3.4']
         )
 
-    def run_command(self):
+    def run_command(self, answer='no'):
         # run() builds its own backend; hand it the real one over the stub API
+        self.output = io.StringIO()
         with patch(
             'desk.plugin.dns.cmd_powerdns.Powerdns', self.pdns_api.backend,
         ):
-            with redirect_stdout(io.StringIO()):
-                with patch('builtins.input', return_value='no'):
-                    self.command.run()
+            with redirect_stdout(self.output):
+                with patch('builtins.input', return_value=answer):
+                    result = self.command.run()
         self.addCleanup(self.command.pdns.api.close)
+        return result
+
+    def test_rebuilding_all_domains_patches_and_deletes_nothing(self):
+        """It used to delete every zone first, and with the zones went what
+        is only in PowerDNS: DNSSEC keys and CAA records."""
+        self.pdns_api.zones = ['test.ch.', 'gone.ch.']
+
+        self.assertTrue(self.run_command(answer='yes'))
+
+        self.assertNotIn('DELETE', self.pdns_api.methods())
+        self.assertIn('PATCH', self.pdns_api.methods())
+        output = self.output.getvalue()
+        self.assertIn('patched in place', output)
+        self.assertIn('ok   test.ch', output)
+        self.assertIn('1/1 zones rebuilt', output)
+
+    def test_rebuilding_all_names_zones_that_have_no_document(self):
+        self.pdns_api.zones = ['test.ch.', 'gone.ch.']
+
+        self.run_command(answer='yes')
+
+        self.assertIn(
+            'no document, zone left as it is: gone.ch',
+            self.output.getvalue(),
+        )
+
+    def test_rebuilding_all_is_not_started_without_a_yes(self):
+        self.pdns_api.zones = ['test.ch.']
+
+        self.run_command(answer='no')
+
+        self.assertEqual(self.pdns_api.methods(), ['GET'])
+
+    def test_a_zone_powerdns_refuses_is_reported_and_the_run_goes_on(self):
+        self.pdns_api.zones = ['test.ch.']
+        self.pdns_api.refuse = 'RRset www.test.ch. IN A: bad'
+
+        self.assertFalse(self.run_command(answer='yes'))
+
+        output = self.output.getvalue()
+        self.assertIn('FAIL test.ch: ', output)
+        self.assertIn('RRset www.test.ch. IN A: bad', output)
+        self.assertIn('0/1 zones rebuilt', output)
+
+    def test_only_delete_says_what_is_lost_and_deletes_every_zone(self):
+        self.pdns_api.zones = ['test.ch.', 'gone.ch.']
+        self.command.settings.only_delete = True
+
+        self.run_command(answer='yes')
+
+        self.assertIn('DNSSEC keys', self.output.getvalue())
+        self.assertEqual(self.pdns_api.methods().count('DELETE'), 2)
+        self.assertNotIn('PATCH', self.pdns_api.methods())
+        self.assertNotIn('POST', self.pdns_api.methods())
+
+    def test_only_delete_needs_a_yes(self):
+        self.pdns_api.zones = ['test.ch.']
+        self.command.settings.only_delete = True
+
+        self.run_command(answer='no')
+
+        self.assertNotIn('DELETE', self.pdns_api.methods())
 
     def test_the_lookup_map_is_read_as_a_document(self):
         self.run_command()
@@ -477,8 +544,9 @@ class StubValidator:
     valid = {}
     mismatches = []
 
-    def __init__(self, doc, lookup=None, lookup_map=None):
+    def __init__(self, doc, lookup=None, lookup_map=None, unreachable=None):
         self.doc = doc
+        self.unreachable = unreachable
         self.lookup = lookup
         self.lookup_map = lookup_map
         StubValidator.built.append(self)
@@ -586,6 +654,50 @@ class DnsCheckCommandTestCase(unittest.TestCase):
         with self.assertRaises(LookupError) as raised:
             self.run_command(target='nope.ch')
         self.assertIn('nope.ch', str(raised.exception))
+
+    def test_every_zone_gets_the_same_set_of_unreachable_nameservers(self):
+        """So a nameserver that is down is waited for once, not per zone."""
+        self.run_command()
+
+        first, second = StubValidator.built
+        self.assertIsNotNone(first.unreachable)
+        self.assertIs(first.unreachable, second.unreachable)
+
+    def run_on_the_nameserver(self, zones, target=None):
+        """dns-check where the PowerDNS API is configured."""
+        api = PowerdnsApiStub(zones=zones)
+        self.command.set_settings(settings(
+            target=target, nameservers=[],
+            powerdns_api_url='http://ns1:8081', powerdns_api_key='devkey',
+        ))
+        self.command.db.close()
+        self.command.db = self.couch.client()
+        self.addCleanup(self.command.db.close)
+        self.output = io.StringIO()
+        with patch('desk.plugin.dns.cmd_powerdns.DnsValidator', StubValidator):
+            with patch('desk.plugin.dns.cmd_powerdns.Powerdns', api.backend):
+                with redirect_stdout(self.output):
+                    return self.command.run()
+
+    def test_a_zone_without_an_active_document_fails_the_check(self):
+        """Two domains deleted years ago were still served; nothing compared
+        what PowerDNS holds with the documents."""
+        result = self.run_on_the_nameserver(['a.ch.', 'b.ch.', 'old.ch.'])
+
+        self.assertFalse(result)
+        self.assertIn(
+            'FAIL old.ch: zone in this PowerDNS, no active document',
+            self.output.getvalue(),
+        )
+
+    def test_zones_that_all_have_a_document_pass(self):
+        self.assertTrue(self.run_on_the_nameserver(['a.ch.', 'b.ch.']))
+
+    def test_checking_one_domain_does_not_list_the_other_zones(self):
+        result = self.run_on_the_nameserver(['a.ch.', 'old.ch.'], target='a.ch')
+
+        self.assertTrue(result)
+        self.assertNotIn('old.ch', self.output.getvalue())
 
 
 class InstallDbCommandTest(unittest.TestCase):

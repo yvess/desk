@@ -1,6 +1,7 @@
 import abc
 import re
 from socket import gethostbyname
+import dns.exception
 import dns.resolver
 
 # one or more "quoted strings", the way a TXT record is written in a zone file
@@ -17,7 +18,8 @@ class DnsValidator(object):
 
     map_doc_id = 'map-ips'
 
-    def __init__(self, doc, lookup=None, resolver=None, lookup_map=None):
+    def __init__(self, doc, lookup=None, resolver=None, lookup_map=None,
+                 unreachable=None):
         self.doc = doc
         self.domain = doc['domain']
         self.resolver = resolver or dns.resolver.Resolver()
@@ -25,6 +27,9 @@ class DnsValidator(object):
         self.lookup = lookup or {}
         # the `$ip_` map, so those values can be compared
         self.lookup_map = lookup_map or {}
+        # nameservers that did not answer; dns-check hands the same set to
+        # every zone's validator so each is waited for only once
+        self.unreachable = set() if unreachable is None else unreachable
         self.valid = []
         # one line per record that does not match, for dns-check to print
         self.mismatches = []
@@ -56,6 +61,9 @@ class DnsValidator(object):
                 answers.append(
                     ''.join(part.decode() for part in answer.strings)
                 )
+            elif record_type == 'SRV':
+                # "priority weight port target.", one value to compare
+                answers.append(answer.to_text())
             else:
                 answers.append(str(getattr(answer, answer_attr)))
         return answers
@@ -95,6 +103,28 @@ class DnsValidator(object):
                     f"{expected!r}, nameserver answers {answers or 'nothing'}"
                 )
 
+    def _validate_srv(self):
+        for item in self.doc.get('srv', []):
+            name = srv_fqdn(item['name'], self.domain)
+            target = item['targethost']
+            if not target.endswith('.'):
+                target = f'{target}.'
+            expected = (
+                f"{item['priority']} {item['weight']} {item['port']} {target}"
+            )
+            answers = self._answers(name, 'SRV', None)
+            self.valid.append(expected in answers)
+            if expected not in answers:
+                self.mismatches.append(
+                    f"{self.nameserver} SRV {name}: document has "
+                    f"{expected!r}, nameserver answers {answers or 'nothing'}"
+                )
+
+    def _unreachable(self, ns, reason):
+        self.unreachable.add(ns)
+        self.valid.append(False)
+        self.mismatches.append(f"{ns}: no answer from the nameserver ({reason})")
+
     def _checked(self):
         is_valid = all(self.valid)
         self.valid = []
@@ -102,16 +132,27 @@ class DnsValidator(object):
 
     def do_check(self):
         for ns in self.doc['nameservers']:
-            self._setup_resolver(ns)
-            self._validate('A', 'ip', q_key='host')
-            self._validate('AAAA', 'ipv6', q_key='host')
-            self._validate('MX', 'host', answer_attr='exchange')
-            self._validate('MX', 'priority', answer_attr='preference')
-            self._validate(
-                'CNAME', 'host', q_key='alias', answer_attr='target'
-            )
-            # the content of each TXT record, asked for at its own name
-            self._validate('TXT', 'content', q_key='name')
+            if ns in self.unreachable:
+                self._unreachable(ns, 'see above')
+                continue
+            # A nameserver that is down or whose name does not resolve is
+            # reported once. It used to end the whole run with a traceback.
+            try:
+                self._setup_resolver(ns)
+                self._validate('A', 'ip', q_key='host')
+                self._validate('AAAA', 'ipv6', q_key='host')
+                self._validate('MX', 'host', answer_attr='exchange')
+                self._validate('MX', 'priority', answer_attr='preference')
+                self._validate(
+                    'CNAME', 'host', q_key='alias', answer_attr='target'
+                )
+                # the content of each TXT record, asked for at its own name
+                self._validate('TXT', 'content', q_key='name')
+                self._validate_srv()
+            except dns.exception.Timeout:
+                self._unreachable(ns, 'timeout')
+            except OSError as error:
+                self._unreachable(ns, error)
         return self._checked()
 
 
@@ -148,6 +189,19 @@ def to_fqdn(name, domain=None):
     if domain:
         return f'{name}.{domain}'
     return name
+
+
+def srv_fqdn(name, domain):
+    """An SRV name inside its zone, whichever way the document spells it.
+
+    Documents hold both `_sip._tcp.example.ch` and plain `_sip._tcp`. The
+    short form used to be written as it stood, which put the record outside
+    the zone.
+    """
+    name = name.rstrip('.')
+    if name == domain or name.endswith(f'.{domain}'):
+        return name
+    return f'{name}.{domain}'
 
 
 def from_fqdn(name, domain):
@@ -209,7 +263,7 @@ class DnsBase(object, metaclass=abc.ABCMeta):
         {
             'name': 'srv',
             'key_id': 'name',
-            # no key_trans: don't add domains automatically
+            'key_trans': srv_fqdn,
             'value_id': 'priority,weight,port,targethost'
         }
     ]
