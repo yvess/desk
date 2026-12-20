@@ -81,6 +81,20 @@
 }
 @end
 
+@implementation DMDomainCaa : COSubItem
+{
+    CPString name @accessors;
+    CPNumber flag @accessors;
+    CPString tag @accessors;
+    CPString value @accessors;
+}
+
+- (CPString)objectValueForOutlineColumn:(CPString)aTableColumn
+{
+  return [CPString stringWithFormat:@"%@ : %@ %@ %@", name, flag, tag, value];
+}
+@end
+
 @implementation DMDomain : COResource
 {
     CPString coId          @accessors;
@@ -109,6 +123,21 @@
     COItemsParent mx       @accessors(readonly);
     COItemsParent txt      @accessors(readonly);
     COItemsParent srv      @accessors(readonly);
+    COItemsParent caa      @accessors(readonly);
+    // DNSSEC: the switch, and the DS records and public key the foreman copies
+    // here once both nameservers sign (read-only in the pad, for the registrar)
+    BOOL isDnssec          @accessors;
+    COItemsParent dnssecDs @accessors;
+    CPString dnssecDnskey  @accessors;
+    // isDnssec as CouchDB has it, to notice that it is being switched off
+    BOOL savedDnssec       @accessors(readonly);
+}
+
+// runs on load, and again after a successful save
+- (void)setAttributes:(JSObject)attributes
+{
+    [super setAttributes:attributes];
+    savedDnssec = isDnssec;
 }
 
 - (CPString)nameIdentifierString
@@ -145,12 +174,14 @@
         mx_items = [[self mx] items],
         txt_items = [[self txt] items],
         srv_items = [[self srv] items],
+        caa_items = [[self caa] items],
         a_array = [],
         aaaa_array = [],
         cname_array = [],
         mx_array = [],
         txt_array = [],
-        srv_array = [];
+        srv_array = [],
+        caa_array = [];
 
     function createCompare(sortkey) {
         var compare = function (x, y) {
@@ -205,9 +236,14 @@
     }];
     srv_array.sort(createCompare('name'));
 
+    [caa_items enumerateObjectsUsingBlock:function(item) {
+        caa_array.push([item JSONFromObject]);
+    }];
+    caa_array.sort(createCompare('name'));
+
     // A space before or after a name or value is never meant. The edit field
     // does not show it, so it used to be saved back unseen.
-    [a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array].forEach(
+    [a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array, caa_array].forEach(
         function(records) {
             records.forEach(function(record) {
                 for (var key in record)
@@ -221,9 +257,9 @@
 
     var json = {},
         couchKeys = ["_id", "_rev", "_attachments", "version", "active_rev", "prev_active_rev", "state","domain", "nameservers", "hostmaster", "refresh",
-                     "retry", "expire", "ttl", "client_id", "template_id", "a", "aaaa", "cname", "mx", "txt", "srv"],
+                     "retry", "expire", "ttl", "client_id", "template_id", "a", "aaaa", "cname", "mx", "txt", "srv", "caa"],
         cappuccinoValues = [coId, coRev, coAttachments, version, activeRev, prevActiveRev, state, domain, nameservers_array, hostmaster, refresh,
-                            retry, expire, ttl, clientId, templateId, a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array];
+                            retry, expire, ttl, clientId, templateId, a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array, caa_array];
 
     for (var i = 0; i < couchKeys.length; i++)
     {
@@ -232,14 +268,42 @@
             json[couchKeys[i]] = cappuccinoValues[i];
         }
     }
+    // Always written, also when off: the worker reads a missing field as
+    // "leave the zone as it is", and only an explicit false stops signing.
+    json['is_dnssec'] = isDnssec ? true : false;
+    if (dnssecDs && [[dnssecDs items] count] > 0)
+    {
+        json['dnssec_ds'] = [dnssecDs items];
+    }
+    if (dnssecDnskey)
+    {
+        json['dnssec_dnskey'] = dnssecDnskey;
+    }
     json['type'] = [[self class] underscoreName];
     return json;
 }
 
-// What PowerDNS would refuse in this document, one line each; empty when it
-// is fine. The same rules as document_problems() in desk/plugin/dns/dnsbase.py,
-// which dns-check runs -- keep the two in step.
-- (CPArray)problems
+// What the registrar asks for: key tag, algorithm, digest type and digest of
+// the SHA-256 DS (digest type 2); nil as long as there is no key.
+- (CPArray)registrarDs
+{
+    var records = dnssecDs ? [dnssecDs items] : [];
+    for (var i = 0; i < records.length; i++)
+    {
+        var parts = records[i].split(" ");
+        if (parts[2] == "2")
+            return parts;
+    }
+    return nil;
+}
+
+// What the worker or PowerDNS would refuse in this document, one line each;
+// empty when it is fine. The same rules as document_problems() in
+// desk/plugin/dns/dnsbase.py, which dns-check runs -- keep the two in step.
+// Like there, the template's records count where the document has none of a
+// type, and a `$ip_` variable counts as the address it stands for. An ipMap of
+// nil (it could not be loaded) leaves the variables unchecked.
+- (CPArray)problemsWithTemplate:(JSObject)template ipMap:(JSObject)ipMap
 {
     var json = [self attributes],
         zone = json.domain,
@@ -270,12 +334,49 @@
             return name;
         return name + "." + zone;
     };
-    (json.a || []).forEach(function(r) { records.push(["A", inZone(r.host), r.ip]); });
-    (json.aaaa || []).forEach(function(r) { records.push(["AAAA", inZone(r.host), r.ipv6]); });
-    (json.cname || []).forEach(function(r) { records.push(["CNAME", inZone(r.alias), r.host]); });
-    (json.mx || []).forEach(function(r) { records.push(["MX", zone, r.host]); });
-    (json.txt || []).forEach(function(r) { records.push(["TXT", inZone(r.name), r.content]); });
-    (json.srv || []).forEach(function(r) { records.push(["SRV", srvName(r.name), r.targethost]); });
+    // the text of a TXT value that is written as quoted strings
+    var plainTxt = function(value) {
+        value = text(value);
+        if (!/^\s*"(?:[^"\\]|\\.)*"(?:\s+"(?:[^"\\]|\\.)*")*\s*$/.test(value))
+            return value;
+        return value.match(/"(?:[^"\\]|\\.)*"/g).map(function(part) {
+            return part.slice(1, -1).replace(/\\(.)/g, "$1");
+        }).join("");
+    };
+    // the address in its usual spelling, nil when it is none
+    var address = function(type, value) {
+        if (type == "A")
+        {
+            var isIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(value) && value.split(".").every(function(part) {
+                return String(Number(part)) == part && Number(part) <= 255;
+            });
+            return isIp ? value : nil;
+        }
+        try {
+            return new URL("http://[" + value + "]/").hostname.slice(1, -1);
+        } catch (error) {
+            return nil;
+        }
+    };
+    var isNumber = function(value, maximum) {
+        return /^\d+$/.test(text(value)) && Number(value) <= maximum;
+    };
+    var entries = function(type) {
+        var own = json[type] || [];
+        return own.length > 0 ? own : (template && template[type]) || [];
+    };
+    // type, absolute name, value, the numbers in front of the value
+    entries("a").forEach(function(r) { records.push(["A", inZone(r.host), r.ip, {}]); });
+    entries("aaaa").forEach(function(r) { records.push(["AAAA", inZone(r.host), r.ipv6, {}]); });
+    entries("cname").forEach(function(r) { records.push(["CNAME", inZone(r.alias), r.host, {}]); });
+    entries("mx").forEach(function(r) { records.push(["MX", zone, r.host, {"priority": r.priority}]); });
+    entries("txt").forEach(function(r) { records.push(["TXT", inZone(r.name), plainTxt(r.content), {}]); });
+    entries("srv").forEach(function(r) {
+        records.push(["SRV", srvName(r.name), r.targethost, {"priority": r.priority, "weight": r.weight, "port": r.port}]);
+    });
+    entries("caa").forEach(function(r) {
+        records.push(["CAA", inZone(r.name), r.tag + " \"" + r.value + "\"", {"flag": r.flag}]);
+    });
 
     var seen = {},
         typesAt = {};
@@ -283,15 +384,41 @@
         var type = record[0],
             name = record[1],
             value = text(record[2]),
-            label = type + " " + name,
-            key = [type, name, value].join("|");
-        if (name.indexOf(" ") >= 0 || (type != "TXT" && value.indexOf(" ") >= 0))
+            numbers = record[3],
+            label = type + " " + name;
+        if (name.indexOf(" ") >= 0 || (type != "TXT" && type != "CAA" && value.indexOf(" ") >= 0))
             problems.push(label + ": a space in the name or value");
         if (name != zone && name.slice(-zone.length - 1) != "." + zone)
             problems.push(label + ": name is outside the zone");
-        if (seen[key])
-            problems.push(label + ": '" + value + "' is there twice");
-        seen[key] = true;
+        if (type == "A" || type == "AAAA")
+        {
+            var isVariable = value.indexOf("$ip_") == 0,
+                resolved = isVariable && ipMap ? text(ipMap[value]) : value;
+            if (isVariable && ipMap && !resolved)
+                problems.push(label + ": unknown variable " + value);
+            else if (!isVariable || ipMap)
+            {
+                var ip = address(type, resolved);
+                if (ip)
+                    value = ip;
+                else
+                    problems.push(label + ": '" + resolved + "' is not an " + (type == "A" ? "IPv4" : "IPv6") + " address");
+            }
+        }
+        else if (type == "MX" || type == "SRV" || type == "CNAME")
+            value = value.replace(/\.+$/, "");
+        var content = [];
+        for (var key in numbers)
+        {
+            if (!isNumber(numbers[key], key == "flag" ? 255 : 65535))
+                problems.push(label + ": " + key + " '" + text(numbers[key]) + "' is not a valid number");
+            content.push(text(numbers[key]));
+        }
+        content = content.concat(value).join(" ");
+        var seenKey = [type, name, content].join("|");
+        if (seen[seenKey])
+            problems.push(label + ": '" + content + "' is there twice");
+        seen[seenKey] = true;
         (typesAt[name] = typesAt[name] || []).push(type);
     });
     for (var name in typesAt)
@@ -329,6 +456,7 @@
         mx = [[COItemsParent alloc] initWithLabel: @"MX"];
         txt = [[COItemsParent alloc] initWithLabel: @"TXT"];
         srv = [[COItemsParent alloc] initWithLabel: @"SRV"];
+        caa = [[COItemsParent alloc] initWithLabel: @"CAA"];
         [self setVersion:1];
     }
     return self;

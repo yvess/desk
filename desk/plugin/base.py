@@ -27,7 +27,8 @@ class MergedDoc(object):
             merged_doc = deepcopy(self.get_template(doc.template_id, cache_key))
             doc_no_empty = {}
             for item_key in list(doc.keys()):
-                if doc[item_key]:
+                # false is a decision, not an empty field: `is_dnssec`
+                if doc[item_key] or doc[item_key] is False:
                     doc_no_empty[item_key] = deepcopy(doc[item_key])
                 else:
                     empty_keys.append(item_key)
@@ -154,4 +155,8 @@ class Updater(object):
         was_successfull = False
         if self.task:
             was_successfull = self.task()
+        # the key is in CouchDB, which only this side can reach
+        if (was_successfull and self.doc.state in ('new', 'changed')
+                and hasattr(self.service, 'sync_dnssec')):
+            self.service.sync_dnssec(self.db)
         return was_successfull

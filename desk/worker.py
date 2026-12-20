@@ -11,7 +11,8 @@ from desk.command import InstallDbCommand, InstallWorkerCommand
 from desk.command import WorkerCommand, MigrateCommand
 is_foreman = True if os.environ.get('WORKER_TYPE', 'worker') == 'foreman' else False
 from desk.plugin.dns.cmd_powerdns import (
-    DnsCheckCommand, PowerdnsExportCommand, PowerdnsRebuildCommand
+    DnsCheckCommand, PowerdnsExportCommand, PowerdnsImportCommand,
+    PowerdnsRebuildCommand
 )
 if is_foreman:
     from desk.plugin.service.cmd import QueryServiceCommand
@@ -89,6 +90,7 @@ class SetupWorkerParser(object):
             ('dns-export-powerdns', PowerdnsExportCommand),
             ('dns-rebuild-powerdns', PowerdnsRebuildCommand),
             ('dns-check', DnsCheckCommand),
+            ('dns-import-powerdns', PowerdnsImportCommand),
         ])
         if is_foreman:
             self.commands['service-query'] = QueryServiceCommand

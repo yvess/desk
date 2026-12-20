@@ -305,6 +305,17 @@ class Foreman(Worker):
                     if state == 'delete':
                         next_state = 'deleted'
 
+                    if doc.get('type') == 'domain':
+                        try:
+                            self._settle_dnssec(doc, next_state)
+                        except httpx.HTTPError:
+                            # the zones are done; what is missing comes with
+                            # the domain's next order. Let out, it would take
+                            # down the _changes queue and leave the order open
+                            self.logger.exception(
+                                'DNSSEC not settled on %s', doc_id
+                            )
+
                     # update state
                     self.db_design.put(
                         url=f'_update/set-state/{doc_id}', params=dict(state=next_state)
@@ -324,6 +335,59 @@ class Foreman(Worker):
                         )
                 self.db.put(url=order_doc._id, content=encode_json(order_doc))
                 self.logger.info(f'order state: {order_doc.state}')
+
+    def _settle_dnssec(self, doc, next_state):
+        """After both nameservers are done: show the DS, or forget the key.
+
+        The workers store a signed domain's key in a document of its own.
+        Its DS records and public key are what the registrar asks for (.eu
+        wants the key too), so they are copied onto the domain document, where
+        the pad shows them. A domain that is no longer signed, or gone, loses
+        them and the key document.
+        Without a `is_dnssec` field nothing was asked for and nothing is done.
+        """
+        # the workers sign what document and template say together
+        is_dnssec = MergedDoc(self.db, doc).doc.get('is_dnssec')
+        if is_dnssec is None and next_state != 'deleted':
+            return
+        key_id = dns.dnssec_key_id(doc.domain)
+        response = self.db.get(key_id)
+        if response.status_code == 404:
+            key_doc = None
+        else:
+            response.raise_for_status()
+            key_doc = response.json()
+        signed = bool(is_dnssec) and next_state != 'deleted'
+        public = {}
+        if signed and key_doc:
+            public = {
+                'dnssec_ds': key_doc['ds'], 'dnssec_dnskey': key_doc['dnskey']
+            }
+
+        self._show_key(doc, public)
+        if key_doc and not signed:
+            self.db.delete(
+                key_id, params=dict(rev=key_doc['_rev'])
+            ).raise_for_status()
+
+    def _show_key(self, doc, public):
+        """Write the key's public part onto the domain document.
+
+        The pad may save the document at the same moment. CouchDB then refuses
+        this write, and it is made again on top of what the pad saved.
+        """
+        fields = ('dnssec_ds', 'dnssec_dnskey')
+        for _ in range(5):
+            if {key: doc[key] for key in fields if key in doc} == public:
+                return
+            for field in fields:
+                doc.pop(field, None)
+            doc.update(public)
+            response = self.db.put(url=doc._id, content=encode_json(doc))
+            if response.status_code != 409:
+                break
+            doc = get_doc(self.db.get(doc._id))
+        response.raise_for_status()
 
     def run(self):
         queue_tasks_open = self._create_queue(

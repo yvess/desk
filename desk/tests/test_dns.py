@@ -13,6 +13,8 @@ import os
 import unittest
 from unittest.mock import patch
 
+import dns.dnssec
+import dns.name
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
@@ -22,7 +24,8 @@ import httpx
 from desk import Worker
 from desk.plugin.base import Updater
 from desk.plugin.dns.dnsbase import (
-    DnsBase, DnsValidator, document_problems, from_fqdn, to_fqdn
+    DnsBase, DnsValidator, caa_content, caa_item, document_problems,
+    from_fqdn, to_fqdn
 )
 from desk.plugin.dns.powerdns import Powerdns, txt_content, txt_value
 from desk.utils import AttributeDict, CouchDBClient, ObjectDict
@@ -208,6 +211,106 @@ class DnsValidatorTestCase(unittest.TestCase):
             "'10 5 5060 sip.test.', nameserver answers nothing"
         ])
 
+    CAA_DOC = {
+        'domain': 'test', 'nameservers': ['ns1.localhost'],
+        'caa': [{'name': '@', 'flag': 0, 'tag': 'issue',
+                 'value': 'letsencrypt.org'}],
+    }
+
+    def test_a_caa_record_is_compared(self):
+        answers = {('test', 'CAA'): ['0 issue "letsencrypt.org"']}
+
+        self.assertTrue(
+            self.validator(doc=self.CAA_DOC, answers=answers).do_check()
+        )
+
+    def test_a_caa_record_with_another_issuer_is_named(self):
+        answers = {('test', 'CAA'): ['0 issue "other-ca.example"']}
+        validator = self.validator(doc=self.CAA_DOC, answers=answers)
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            "ns1.localhost CAA test: document has "
+            "'0 issue \"letsencrypt.org\"', nameserver answers "
+            "['0 issue \"other-ca.example\"']"
+        ])
+
+    # a made-up key: 64 bytes of P-256 public key, base64
+    DNSKEY = ('257 3 13 AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAh'
+              'IiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QA==')
+
+    def signed(self, ns_keys, parent_ds, domain='test', **doc):
+        """A signed domain checked against its nameserver and its parent."""
+        doc = {'domain': domain, 'nameservers': ['ns1.localhost'],
+               'is_dnssec': True, **doc}
+        answers = {(domain, 'DNSKEY'): ns_keys} if ns_keys else {}
+        parent = StubResolver(
+            {(domain, 'DS'): parent_ds} if parent_ds else {}
+        )
+        validator = DnsValidator(
+            doc, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=StubResolver(answers), parent_resolver=parent,
+        )
+        self.ds = dns.dnssec.make_ds(
+            dns.name.from_text(domain),
+            dns.rdata.from_text('IN', 'DNSKEY', self.DNSKEY), 'SHA256',
+        ).to_text()
+        return validator
+
+    def test_a_signed_domain_with_its_key_and_ds_is_valid(self):
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+        validator.parent_resolver.answers = {('test', 'DS'): [self.ds]}
+
+        self.assertTrue(validator.do_check())
+        self.assertEqual(validator.notes, [])
+
+    def test_a_signed_domain_the_nameserver_does_not_sign(self):
+        validator = self.signed([], None)
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            'ns1.localhost DNSSEC: document has is_dnssec, nameserver answers '
+            'no DNSKEY'
+        ])
+
+    def test_a_nameserver_signing_with_another_key(self):
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = ['1 13 2 ' + '00' * 32]
+        validator.parent_resolver.answers = {
+            ('test', 'DS'): ['1 13 2 ' + '00' * 32]
+        }
+
+        self.assertFalse(validator.do_check())
+        self.assertIn('another key', validator.mismatches[0])
+
+    def test_no_ds_at_the_parent_is_a_note_not_a_failure(self):
+        """The zone is signed, resolvers just do not validate it yet."""
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+
+        self.assertTrue(validator.do_check())
+        self.assertIn('no DS at the parent zone', validator.notes[0])
+
+    def test_a_ds_of_another_key_at_the_parent_fails(self):
+        """Validating resolvers refuse the whole domain then."""
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds]
+        validator.parent_resolver.answers = {
+            ('test', 'DS'): ['1 13 2 ' + '00' * 32]
+        }
+
+        self.assertFalse(validator.do_check())
+        self.assertIn('DS at the parent zone', validator.mismatches[0])
+
+    def test_another_digest_of_the_same_key_at_the_parent_is_fine(self):
+        sha384 = '1 13 4 ' + 'ab' * 48
+        validator = self.signed([self.DNSKEY], None)
+        validator.doc['dnssec_ds'] = [self.ds, sha384]
+        validator.parent_resolver.answers = {('test', 'DS'): [sha384]}
+
+        self.assertTrue(validator.do_check())
+
     def test_a_nameserver_that_does_not_answer_is_reported_once(self):
         """A timeout used to end the whole run with a traceback."""
         validator = self.validator()
@@ -333,6 +436,71 @@ class DocumentProblemsTest(unittest.TestCase):
             txt=[{'name': '@', 'content': 'v=spf1 a mx -all'}],
         ), ['CNAME www.test.ch: a space in the name or value'])
 
+    def test_a_caa_record_is_not_a_problem_but_doubled_it_is(self):
+        caa = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'ca.example'}
+        self.assertEqual(self.problems(caa=[caa]), [])
+        self.assertEqual(
+            self.problems(caa=[caa, dict(caa)]),
+            ["CAA test.ch: '0 issue \"ca.example\"' is there twice"],
+        )
+
+    def test_records_that_differ_only_in_their_numbers_are_not_doubled(self):
+        srv = {'name': '_sip._tcp', 'targethost': 'sip.test.ch',
+               'priority': 1, 'weight': 1, 'port': 5060}
+        mx = {'host': 'mx1.test.ch', 'priority': 10}
+        self.assertEqual(self.problems(
+            srv=[srv, {**srv, 'port': 5061}], mx=[mx, {**mx, 'priority': 20}],
+        ), [])
+        self.assertEqual(
+            self.problems(mx=[mx, {**mx, 'host': 'mx1.test.ch.'}]),
+            ["MX test.ch: '10 mx1.test.ch' is there twice"],
+        )
+
+    def test_a_number_that_is_none(self):
+        """An empty CAA flag used to end the whole dns-check run."""
+        self.assertEqual(self.problems(
+            caa=[{'name': '@', 'flag': '', 'tag': 'issue', 'value': 'ca.ex'}],
+            mx=[{'host': 'mx1.test.ch', 'priority': None}],
+        ), [
+            'MX test.ch: priority None is not a valid number',
+            "CAA test.ch: flag '' is not a valid number",
+        ])
+
+    def test_an_address_of_the_wrong_kind(self):
+        self.assertEqual(self.problems(
+            a=[{'host': 'www', 'ip': '1.2.3.400'}],
+            aaaa=[{'host': 'www', 'ipv6': '1.2.3.4'},
+                  {'host': 'web', 'ipv6': '2001:db8::1'}],
+        ), [
+            "A www.test.ch: '1.2.3.400' is not an IPv4 address",
+            "AAAA www.test.ch: '1.2.3.4' is not an IPv6 address",
+        ])
+
+    def test_a_variable_the_map_does_not_have(self):
+        self.assertEqual(
+            self.problems(a=[{'host': 'www', 'ip': '$ip_gone'}]),
+            ['A www.test.ch: unknown variable $ip_gone'],
+        )
+
+    def test_a_txt_value_once_bare_and_once_quoted(self):
+        self.assertEqual(self.problems(txt=[
+            {'name': '@', 'content': 'v=spf1 -all'},
+            {'name': '@', 'content': '"v=spf1 -all"'},
+        ]), ["TXT test.ch: 'v=spf1 -all' is there twice"])
+
+    def test_dns_check_survives_a_caa_flag_that_is_no_number(self):
+        doc = {
+            'domain': 'test', 'nameservers': ['ns1.localhost'],
+            'caa': [{'name': '@', 'flag': '', 'tag': 'issue',
+                     'value': 'ca.example'}],
+        }
+        validator = DnsValidator(
+            doc, lookup={'ns1.localhost': '127.0.0.1'},
+            resolver=StubResolver(),
+        )
+
+        self.assertFalse(validator.do_check())
+
     def test_dns_check_reports_them_without_asking_the_nameserver(self):
         doc = {
             'domain': 'test', 'nameservers': [],
@@ -345,6 +513,25 @@ class DocumentProblemsTest(unittest.TestCase):
         self.assertEqual(validator.mismatches, [
             'document: CNAME gal.test: the name also has other records (A)'
         ])
+
+
+class CaaContentTest(unittest.TestCase):
+    def test_a_document_entry_becomes_master_file_content(self):
+        item = {'name': '@', 'flag': '0', 'tag': 'issue',
+                'value': 'letsencrypt.org'}
+        self.assertEqual(caa_content(item), '0 issue "letsencrypt.org"')
+
+    def test_content_from_powerdns_becomes_a_document_entry(self):
+        self.assertEqual(
+            caa_item('@', '0 issuewild "ca.example; account=1"'),
+            {'name': '@', 'flag': 0, 'tag': 'issuewild',
+             'value': 'ca.example; account=1'},
+        )
+
+    def test_the_pair_round_trips(self):
+        item = {'name': 'sub', 'flag': 128, 'tag': 'iodef',
+                'value': 'mailto:security@example.ch'}
+        self.assertEqual(caa_item('sub', caa_content(item)), item)
 
 
 class FqdnTestCase(unittest.TestCase):
@@ -720,6 +907,24 @@ class PowerdnsCreateTest(unittest.TestCase):
             f"_sip._tcp.{doc['domain']}.", f"_xmpp._tcp.{doc['domain']}.",
         })
 
+    def test_a_caa_record_is_written(self):
+        doc = merged_domain()
+        doc['caa'] = [{'name': '@', 'flag': 0, 'tag': 'issue',
+                       'value': 'letsencrypt.org'}]
+        api = PowerdnsApiStub()
+        with api.backend(doc) as pdns:
+            pdns.create()
+        caa = [
+            rrset for rrset in api.sent('POST')[0]['rrsets']
+            if rrset['type'] == 'CAA'
+        ]
+        self.assertEqual(len(caa), 1)
+        self.assertEqual(caa[0]['name'], f"{doc['domain']}.")
+        self.assertEqual(
+            [record['content'] for record in caa[0]['records']],
+            ['0 issue "letsencrypt.org"'],
+        )
+
     def test_cname_targets_are_absolute(self):
         self.assertEqual(self.rrsets[('blog.test.', 'CNAME')], ['www.test.'])
 
@@ -787,6 +992,23 @@ class PowerdnsCreateOnExistingZoneTest(unittest.TestCase):
             rrsets,
         )
 
+    def test_a_caa_record_the_document_does_not_list_is_deleted(self):
+        """CAA is a managed type now. Records made by hand with pdnsutil
+        have to be imported into the documents (dns-import-powerdns) before
+        a zone is rebuilt, or they go."""
+        zone = {'rrsets': [
+            {'name': 'test.', 'type': 'CAA', 'ttl': 3600,
+             'records': [{'content': '0 issue "letsencrypt.org"'}]},
+        ]}
+        api = PowerdnsApiStub(zone=zone, zones=['test.'])
+        with api.backend(doc=merged_domain()) as pdns:
+            pdns.create()
+
+        self.assertIn(
+            {'name': 'test.', 'type': 'CAA', 'changetype': 'DELETE'},
+            api.sent('PATCH')[0]['rrsets'],
+        )
+
     def test_the_zones_serial_is_kept(self):
         zone = {'rrsets': [
             {'name': 'test.', 'type': 'SOA', 'ttl': 3600,
@@ -829,6 +1051,20 @@ class PowerdnsUpdateTest(unittest.TestCase):
 
         self.assertTrue(all(r['changetype'] == 'REPLACE' for r in rrsets))
         self.assertEqual(self.record_types(rrsets), {'A'})
+
+    def test_a_new_caa_record_reaches_the_zone(self):
+        caa = {'name': '@', 'flag': 0, 'tag': 'issue', 'value': 'ca.example'}
+        doc = dict(merged_domain(), caa=[caa])
+        rrsets = self.rrsets_for(
+            {'update': {}, 'remove': {}, 'append': {'caa': [caa]}}, doc=doc,
+        )
+
+        self.assertEqual(self.record_types(rrsets), {'CAA'})
+        content = [
+            record['content'] for rrset in rrsets if rrset['type'] == 'CAA'
+            for record in rrset['records']
+        ]
+        self.assertEqual(content, ['0 issue "ca.example"'])
 
     def test_it_leaves_untouched_types_alone(self):
         rrsets = self.rrsets_for({
@@ -1071,6 +1307,181 @@ class PowerdnsExportTest(unittest.TestCase):
         self.assertEqual(
             self.records()['txt'], [('@', 'p=abcdef.'), ('@', 'v=spf1 -all.')]
         )
+
+
+class KeyApiStub:
+    """The cryptokeys part of the PowerDNS API, with keys it remembers.
+
+    A created key is numbered; an imported one comes back with the DNSKEY
+    its private key stands for (here: the text after `private-`).
+    """
+
+    def __init__(self, keys=()):
+        self.keys = [dict(key) for key in keys]
+        self.requests = []
+        self.next_id = 10
+
+    def handler(self, request):
+        body = json.loads(request.content) if request.content else None
+        path = request.url.path
+        self.requests.append((request.method, path.split('/zones/')[1], body))
+        if path.endswith('/rectify'):
+            return httpx.Response(200, json={'result': 'Rectified'})
+        if request.method == 'GET' and path.endswith('/cryptokeys'):
+            return httpx.Response(200, json=[
+                {k: v for k, v in key.items() if k != 'privatekey'}
+                for key in self.keys
+            ])
+        if request.method == 'GET':
+            key_id = int(path.rsplit('/', 1)[1])
+            return httpx.Response(
+                200, json=next(k for k in self.keys if k['id'] == key_id)
+            )
+        if request.method == 'POST':
+            name = body['content'][len('private-'):] if 'content' in body \
+                else f'made{self.next_id}'
+            key = key_fixture(name, key_id=self.next_id)
+            self.next_id += 1
+            self.keys.append(key)
+            return httpx.Response(201, json=key)
+        key_id = int(path.rsplit('/', 1)[1])
+        self.keys = [k for k in self.keys if k['id'] != key_id]
+        return httpx.Response(204)
+
+    def calls(self, method):
+        return [path for verb, path, _ in self.requests if verb == method]
+
+
+def key_fixture(name, key_id=1):
+    return {
+        'id': key_id, 'dnskey': f'257 3 13 {name}', 'ds': [f'1 13 2 {name}'],
+        'privatekey': f'private-{name}',
+    }
+
+
+class KeyCouch:
+    """The key document's home: GET, PUT (409 when told to) and nothing else."""
+
+    def __init__(self, key_doc=None, taken_by=None):
+        self.key_doc = key_doc
+        # what another nameserver stores between this one's GET and PUT
+        self.taken_by = taken_by
+        self.puts = []
+
+    def handler(self, request):
+        if request.method == 'PUT':
+            self.puts.append(json.loads(request.content))
+            if self.taken_by:
+                self.key_doc, self.taken_by = self.taken_by, None
+                return httpx.Response(409, json={'error': 'conflict'})
+            self.key_doc = self.puts[-1]
+            return httpx.Response(201, json={'ok': True})
+        if self.key_doc is None:
+            return httpx.Response(404, json={'error': 'not_found'})
+        return httpx.Response(200, json=self.key_doc)
+
+
+class PowerdnsDnssecTest(unittest.TestCase):
+    """Both nameservers sign with one key, which lives in CouchDB."""
+
+    def sync(self, dnssec, keys=(), key_doc=None, taken_by=None):
+        self.api = KeyApiStub(keys)
+        self.couch = KeyCouch(key_doc, taken_by)
+        db = CouchDBClient.db(
+            'http://cdb:5984', db_name='desk_drawer',
+            transport=httpx.MockTransport(self.couch.handler),
+        )
+        self.addCleanup(db.close)
+        pdns = Powerdns(
+            ObjectDict(
+                powerdns_api_url='http://ns1:8081', powerdns_api_key='devkey'
+            ),
+            transport=httpx.MockTransport(self.api.handler),
+        )
+        doc = {'domain': 'test.ch'}
+        if dnssec is not None:
+            doc['is_dnssec'] = dnssec
+        pdns.set_docs(doc)
+        with pdns:
+            pdns.sync_dnssec(db)
+
+    def dnskeys(self):
+        return [key['dnskey'] for key in self.api.keys]
+
+    def test_the_first_nameserver_makes_the_key_and_stores_it(self):
+        self.sync(dnssec=True)
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 made10'])
+        stored, = self.couch.puts
+        self.assertEqual(stored['_id'], 'dnsseckey-test.ch')
+        self.assertEqual(stored['privatekey'], 'private-made10')
+        self.assertEqual(stored['ds'], ['1 13 2 made10'])
+        self.assertIn('test.ch./rectify', self.api.calls('PUT'))
+
+    def test_the_second_nameserver_imports_the_stored_key(self):
+        self.sync(dnssec=True, key_doc=key_fixture('stored'))
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+        self.assertEqual(self.couch.puts, [])
+
+    def test_losing_the_race_drops_the_own_key_for_the_stored_one(self):
+        """Both workers start at once; CouchDB lets one PUT through."""
+        self.sync(dnssec=True, taken_by=key_fixture('other'))
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 other'])
+
+    def test_a_zone_signed_by_hand_keeps_its_key(self):
+        """A new key would make the DS at the registrar wrong."""
+        self.sync(dnssec=True, keys=[key_fixture('byhand')])
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 byhand'])
+        self.assertEqual(self.api.calls('POST'), [])
+        self.assertEqual(self.couch.puts[0]['privatekey'], 'private-byhand')
+
+    def test_a_zone_already_in_step_is_left_alone(self):
+        self.sync(
+            dnssec=True, keys=[key_fixture('same')],
+            key_doc=key_fixture('same'),
+        )
+
+        self.assertEqual(self.api.calls('POST'), [])
+        self.assertEqual(self.api.calls('DELETE'), [])
+
+    def test_a_wrong_key_is_replaced_by_the_stored_one(self):
+        self.sync(
+            dnssec=True, keys=[key_fixture('wrong')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+
+    def test_switched_off_removes_the_key_desk_stored(self):
+        self.sync(
+            dnssec=False, keys=[key_fixture('stored')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.api.keys, [])
+
+    def test_a_key_made_by_hand_is_not_removed(self):
+        """No key document: desk did not sign this zone. An installation that
+        has not run dns-import-powerdns yet must not lose its keys."""
+        self.sync(dnssec=False, keys=[key_fixture('byhand')])
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 byhand'])
+        self.assertEqual(self.api.calls('DELETE'), [])
+
+
+    def test_without_the_field_a_signed_zone_is_left_alone(self):
+        """An older pad drops fields it does not know. Losing `is_dnssec` that
+        way must not unsign a zone whose DS is at the registrar."""
+        self.sync(
+            dnssec=None, keys=[key_fixture('stored')],
+            key_doc=key_fixture('stored'),
+        )
+
+        self.assertEqual(self.dnskeys(), ['257 3 13 stored'])
+        self.assertEqual(self.api.requests, [])
 
 
 class WorkerBackendFailureTest(unittest.TestCase):

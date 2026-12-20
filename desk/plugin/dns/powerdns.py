@@ -10,14 +10,18 @@ from collections import OrderedDict
 
 import httpx
 
-from desk.plugin.dns import DnsBase, from_fqdn, txt_plain, txt_value
+from desk.plugin.dns import (
+    DnsBase, caa_content, dnssec_key_id, from_fqdn, txt_plain, txt_value
+)
 
 SOA_FORMAT = (
     "{primary} {hostmaster} {serial} {soa_refresh} {soa_retry} "
     "{soa_expire} {soa_default_ttl}"
 )
 # every record type this worker manages; anything else in the zone is left alone
-MANAGED_TYPES = ('SOA', 'NS', 'A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV')
+MANAGED_TYPES = (
+    'SOA', 'NS', 'A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'CAA'
+)
 # a single <character-string> in a TXT record holds at most this many bytes
 TXT_CHUNK = 255
 
@@ -107,6 +111,8 @@ class Powerdns(DnsBase):
             )
         if name == 'txt':
             return txt_content(value)
+        if name == 'caa':
+            return caa_content(value)
         if name == 'cname':
             return fqdn(value)
         if value.startswith('$ip_'):
@@ -279,6 +285,70 @@ class Powerdns(DnsBase):
         self.del_domain(self.doc['domain'])
         return True
 
+    # -- DNSSEC ----------------------------------------------------------------
+
+    def sync_dnssec(self, db):
+        """Sign the zone with the domain's one key, or stop signing it.
+
+        Both nameservers have to sign with the same key, and all they share is
+        CouchDB, so the key lives there in a document of its own. Whichever
+        worker comes first stores the key; CouchDB refuses the second PUT, and
+        that worker drops what it made and imports the stored key instead.
+        A zone that was signed by hand already has a key: that one is stored,
+        not replaced, so its DS at the registrar stays valid.
+
+        `is_dnssec` is true (sign), false (stop signing) or not there at all,
+        which means: leave the zone as it is. A writer that does not know the
+        field -- an older pad -- drops it, and must not unsign a zone whose DS
+        is at the registrar by doing so.
+        """
+        if self.doc.get('is_dnssec') is None:
+            return
+        self.set_domain(self.doc['domain'])
+        keys_url = f'/zones/{self.zone}/cryptokeys'
+        keys = self._request('GET', keys_url).json()
+        key_id = dnssec_key_id(self.domain)
+        response = db.get(key_id)
+        if response.status_code != 404:
+            response.raise_for_status()
+        key_doc = None if response.status_code == 404 else response.json()
+
+        if not self.doc.get('is_dnssec'):
+            # only a zone desk signed is unsigned again; keys without a key
+            # document were made by hand and are not desk's to remove
+            if key_doc is not None:
+                for key in keys:
+                    self._request('DELETE', f"{keys_url}/{key['id']}")
+            return
+
+        if key_doc is None:
+            if not keys:
+                keys = [self._request('POST', keys_url, json={
+                    'keytype': 'csk', 'active': True, 'published': True,
+                    'algorithm': 'ecdsa256',
+                }).json()]
+            key = self._request('GET', f"{keys_url}/{keys[0]['id']}").json()
+            stored = db.put(key_id, json={
+                '_id': key_id, 'type': 'dnssec_key', 'domain': self.domain,
+                'dnskey': key['dnskey'], 'ds': key['ds'],
+                'privatekey': key['privatekey'],
+            })
+            if stored.status_code != 409:
+                stored.raise_for_status()
+                self._request('PUT', f'/zones/{self.zone}/rectify')
+                return
+            # the other nameserver was first
+            key_doc = db.get(key_id).json()
+
+        if [key['dnskey'] for key in keys] != [key_doc['dnskey']]:
+            for key in keys:
+                self._request('DELETE', f"{keys_url}/{key['id']}")
+            self._request('POST', keys_url, json={
+                'keytype': 'csk', 'active': True, 'published': True,
+                'content': key_doc['privatekey'],
+            })
+        self._request('PUT', f'/zones/{self.zone}/rectify')
+
     # -- reading a zone back ---------------------------------------------------
 
     def get_records(self, domain):
@@ -291,7 +361,7 @@ class Powerdns(DnsBase):
         zone = self._request('GET', f'/zones/{self.zone}').json()
         records = OrderedDict(
             (rtype, []) for rtype in
-            ('a', 'aaaa', 'cname', 'mx', 'ns', 'txt', 'srv')
+            ('a', 'aaaa', 'cname', 'mx', 'ns', 'txt', 'srv', 'caa')
         )
         for rrset in zone['rrsets']:
             rtype = rrset['type'].lower()

@@ -1,9 +1,13 @@
 import abc
+import ipaddress
 import re
 from socket import gethostbyname
+import dns.dnssec
 import dns.exception
+import dns.name
 import dns.resolver
 
+IP_ADDRESS = {4: ipaddress.IPv4Address, 6: ipaddress.IPv6Address}
 # one or more "quoted strings", the way a TXT record is written in a zone file
 QUOTED_STRINGS = re.compile(r'\s*"(?:[^"\\]|\\.)*"(?:\s+"(?:[^"\\]|\\.)*")*\s*')
 
@@ -19,7 +23,7 @@ class DnsValidator(object):
     map_doc_id = 'map-ips'
 
     def __init__(self, doc, lookup=None, resolver=None, lookup_map=None,
-                 unreachable=None):
+                 unreachable=None, parent_resolver=None):
         self.doc = doc
         self.domain = doc['domain']
         self.resolver = resolver or dns.resolver.Resolver()
@@ -33,6 +37,11 @@ class DnsValidator(object):
         self.valid = []
         # one line per record that does not match, for dns-check to print
         self.mismatches = []
+        # worth saying, but not a failed check
+        self.notes = []
+        # asks the world, not the zone's own nameservers: for the DS at the
+        # parent zone. Made on first use, only signed domains need it.
+        self.parent_resolver = parent_resolver
 
     def _setup_resolver(self, ns):
         self.nameserver = ns
@@ -61,8 +70,9 @@ class DnsValidator(object):
                 answers.append(
                     ''.join(part.decode() for part in answer.strings)
                 )
-            elif record_type == 'SRV':
-                # "priority weight port target.", one value to compare
+            elif record_type in ('SRV', 'CAA'):
+                # the whole record as one value: "priority weight port
+                # target." and 'flag tag "value"'
                 answers.append(answer.to_text())
             else:
                 answers.append(str(getattr(answer, answer_attr)))
@@ -120,6 +130,89 @@ class DnsValidator(object):
                     f"{expected!r}, nameserver answers {answers or 'nothing'}"
                 )
 
+    def _validate_caa(self):
+        for item in self.doc.get('caa', []):
+            name = to_fqdn(item['name'], self.domain)
+            expected = caa_content(item)
+            answers = self._answers(name, 'CAA', None)
+            self.valid.append(expected in answers)
+            if expected not in answers:
+                self.mismatches.append(
+                    f"{self.nameserver} CAA {name}: document has "
+                    f"{expected!r}, nameserver answers {answers or 'nothing'}"
+                )
+
+    def _signing_keys(self, resolver):
+        """The DS (SHA-256) of every key-signing DNSKEY the resolver gets."""
+        try:
+            response = resolver.resolve(self.domain, 'DNSKEY')
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN,
+                dns.resolver.NoNameservers):
+            return set()
+        name = dns.name.from_text(self.domain)
+        return {
+            dns.dnssec.make_ds(name, key, 'SHA256').to_text()
+            for key in response if key.flags & 1
+        }
+
+    def _document_ds(self):
+        return {
+            ds.lower() for ds in self.doc.get('dnssec_ds', [])
+            if ds.split()[2] == '2'
+        }
+
+    def _validate_dnssec(self):
+        """A signed domain: this nameserver signs, with the stored key."""
+        if not self.doc.get('is_dnssec'):
+            return
+        served = self._signing_keys(self.resolver)
+        expected = self._document_ds()
+        if not served:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"{self.nameserver} DNSSEC: document has is_dnssec, "
+                f"nameserver answers no DNSKEY"
+            )
+        elif expected and not expected & served:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"{self.nameserver} DNSSEC: nameserver signs with another "
+                f"key than the document's DS {sorted(expected)}"
+            )
+
+    def _validate_parent_ds(self):
+        """Is the DS at the registry, and is it this key's?
+
+        No DS is not a failure -- the zone is signed, resolvers just do not
+        validate it yet. A DS of another key is one: validating resolvers
+        then refuse the whole domain.
+        """
+        expected = self._document_ds()
+        if not self.doc.get('is_dnssec') or not expected:
+            return
+        if self.parent_resolver is None:
+            self.parent_resolver = dns.resolver.Resolver()
+        try:
+            response = self.parent_resolver.resolve(self.domain, 'DS')
+        except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+            self.notes.append(
+                "DNSSEC: no DS at the parent zone, resolvers do not "
+                f"validate. To register: {sorted(expected)}"
+            )
+            return
+        except (dns.exception.DNSException, OSError) as error:
+            self.notes.append(f"DNSSEC: DS at the parent not checked ({error})")
+            return
+        at_parent = {ds.to_text().lower() for ds in response}
+        # the parent may hold another digest of the same key than SHA-256
+        ours = {ds.lower() for ds in self.doc['dnssec_ds']}
+        if not ours & at_parent:
+            self.valid.append(False)
+            self.mismatches.append(
+                f"DNSSEC: the DS at the parent zone {sorted(at_parent)} is "
+                f"not this key's {sorted(expected)}"
+            )
+
     def _unreachable(self, ns, reason):
         self.unreachable.add(ns)
         self.valid.append(False)
@@ -134,6 +227,7 @@ class DnsValidator(object):
         for problem in document_problems(self.doc, self.lookup_map):
             self.valid.append(False)
             self.mismatches.append(f"document: {problem}")
+        self._validate_parent_ds()
         for ns in self.doc['nameservers']:
             if ns in self.unreachable:
                 self._unreachable(ns, 'see above')
@@ -152,11 +246,33 @@ class DnsValidator(object):
                 # the content of each TXT record, asked for at its own name
                 self._validate('TXT', 'content', q_key='name')
                 self._validate_srv()
+                self._validate_caa()
+                self._validate_dnssec()
             except dns.exception.Timeout:
                 self._unreachable(ns, 'timeout')
             except OSError as error:
                 self._unreachable(ns, error)
         return self._checked()
+
+
+def dnssec_key_id(domain):
+    """The document that holds a signed domain's key, for both nameservers."""
+    return f'dnsseckey-{domain}'
+
+
+def caa_content(item):
+    """A CAA record as PowerDNS and dnspython write it: 0 issue "ca.example"."""
+    value = str(item['value']).replace('\\', '\\\\').replace('"', '\\"')
+    return f"{item['flag']} {item['tag']} \"{value}\""
+
+
+def caa_item(name, content):
+    """The inverse: master-file CAA content as a document entry."""
+    flag, tag, value = content.split(' ', 2)
+    return {
+        'name': name, 'flag': int(flag), 'tag': tag,
+        'value': txt_value(value) if value.startswith('"') else value,
+    }
 
 
 def txt_value(content):
@@ -207,47 +323,93 @@ def srv_fqdn(name, domain):
     return f'{name}.{domain}'
 
 
+def is_number(value, maximum):
+    try:
+        return 0 <= int(value) <= maximum
+    except (TypeError, ValueError):
+        return False
+
+
 def document_problems(doc, lookup_map=None):
-    """What PowerDNS would refuse in a domain document, one line each.
+    """What the worker or PowerDNS would refuse in a domain document, one line
+    each.
 
     A zone can answer every record of such a document and still be out of
     reach: the next change of the record type is rejected as a whole. Checked
-    here, without asking anyone, so `dns-check` names them beforehand.
+    here, without asking anyone, so `dns-check` names them beforehand. The pad
+    applies the same rules on save: `problems...` in desk_pad/DMDomain.j.
     """
     domain = doc['domain']
     lookup_map = lookup_map or {}
     problems = []
-    # (type, absolute name, value) for every record; a `$ip_` variable counts
-    # as the address it stands for, so it can double a literal one
+    # (type, absolute name, value, the numbers in front of the value)
     records = []
     for item in doc.get('a', []):
-        records.append(('A', to_fqdn(item['host'], domain), item['ip']))
+        records.append(('A', to_fqdn(item['host'], domain), item['ip'], {}))
     for item in doc.get('aaaa', []):
-        records.append(('AAAA', to_fqdn(item['host'], domain), item['ipv6']))
-    for item in doc.get('cname', []):
-        records.append(('CNAME', to_fqdn(item['alias'], domain), item['host']))
-    for item in doc.get('mx', []):
-        records.append(('MX', domain, item['host']))
-    for item in doc.get('txt', []):
-        records.append(('TXT', to_fqdn(item['name'], domain), item['content']))
-    for item in doc.get('srv', []):
         records.append(
-            ('SRV', srv_fqdn(item['name'], domain), item['targethost'])
+            ('AAAA', to_fqdn(item['host'], domain), item['ipv6'], {})
         )
+    for item in doc.get('cname', []):
+        records.append(
+            ('CNAME', to_fqdn(item['alias'], domain), item['host'], {})
+        )
+    for item in doc.get('mx', []):
+        records.append(
+            ('MX', domain, item['host'], {'priority': item.get('priority')})
+        )
+    for item in doc.get('txt', []):
+        records.append((
+            'TXT', to_fqdn(item['name'], domain),
+            txt_plain(str(item['content'])), {}
+        ))
+    for item in doc.get('srv', []):
+        records.append((
+            'SRV', srv_fqdn(item['name'], domain), item['targethost'],
+            {key: item.get(key) for key in ('priority', 'weight', 'port')}
+        ))
+    for item in doc.get('caa', []):
+        records.append((
+            'CAA', to_fqdn(item['name'], domain),
+            f"{item['tag']} \"{item['value']}\"", {'flag': item.get('flag')}
+        ))
 
     seen = set()
-    for rtype, name, value in records:
-        value = str(lookup_map.get(value, value))
-        if ' ' in name or (rtype != 'TXT' and ' ' in value):
+    for rtype, name, value, numbers in records:
+        value = str(value)
+        if ' ' in name or (rtype not in ('TXT', 'CAA') and ' ' in value):
             problems.append(f"{rtype} {name}: a space in the name or value")
         if name != domain and not name.endswith(f'.{domain}'):
             problems.append(f"{rtype} {name}: name is outside the zone")
-        if (rtype, name, value) in seen:
-            problems.append(f"{rtype} {name}: {value!r} is there twice")
-        seen.add((rtype, name, value))
+        if rtype in ('A', 'AAAA'):
+            # a variable counts as the address it stands for, so it can
+            # double a literal one
+            address = lookup_map.get(value, value)
+            version = 4 if rtype == 'A' else 6
+            try:
+                value = str(IP_ADDRESS[version](address))
+            except ValueError:
+                problems.append(
+                    f"{rtype} {name}: unknown variable {value}"
+                    if address.startswith('$ip_') else
+                    f"{rtype} {name}: {address!r} is not an IPv{version}"
+                    " address"
+                )
+        elif rtype in ('MX', 'SRV', 'CNAME'):
+            # the worker writes the host absolute, with or without the dot
+            value = value.rstrip('.')
+        for key, number in numbers.items():
+            if not is_number(number, 255 if key == 'flag' else 65535):
+                problems.append(
+                    f"{rtype} {name}: {key} {number!r} is not a valid number"
+                )
+        content = ' '.join([*map(str, numbers.values()), value])
+        if (rtype, name, content) in seen:
+            problems.append(f"{rtype} {name}: {content!r} is there twice")
+        seen.add((rtype, name, content))
 
     types_at = {}
-    for rtype, name, value in records:
+    for rtype, name, *_ in records:
         types_at.setdefault(name, []).append(rtype)
     for name, types in types_at.items():
         if 'CNAME' not in types:
@@ -323,6 +485,12 @@ class DnsBase(object, metaclass=abc.ABCMeta):
             'key_id': 'name',
             'key_trans': srv_fqdn,
             'value_id': 'priority,weight,port,targethost'
+        },
+        {
+            'name': 'caa',
+            'key_id': 'name',
+            'key_trans': to_fqdn,
+            'value_id': 'flag,tag,value'
         }
     ]
     map_doc_id = 'map-ips'

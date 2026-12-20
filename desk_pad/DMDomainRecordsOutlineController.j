@@ -44,6 +44,7 @@
     [domainEntries addObjectsFromArray:[[[self domainRecord] mx] items]];
     [domainEntries addObjectsFromArray:[[[self domainRecord] txt] items]];
     [domainEntries addObjectsFromArray:[[[self domainRecord] srv] items]];
+    [domainEntries addObjectsFromArray:[[[self domainRecord] caa] items]];
     [domainEntries enumerateObjectsUsingBlock:function(item) {
         [lookupDomainEntries setObject:item forKey:[item objectValueForOutlineColumn:@"entry"]];
     }];
@@ -56,20 +57,25 @@
         domainRecordCnameItems = [[[self domainRecord] cname] items],
         domainRecordMxItems = [[[self domainRecord] mx] items],
         domainRecordTxtItems = [[[self domainRecord] txt] items],
-        domainRecordSrvItems = [[[self domainRecord] srv] items];
+        domainRecordSrvItems = [[[self domainRecord] srv] items],
+        domainRecordCaaItems = [[[self domainRecord] caa] items];
     [domainRecordAItems removeObject:sender.domainEntry];
     [domainRecordAaaaItems removeObject:sender.domainEntry];
     [domainRecordCnameItems removeObject:sender.domainEntry];
     [domainRecordMxItems removeObject:sender.domainEntry];
     [domainRecordTxtItems removeObject:sender.domainEntry];
     [domainRecordSrvItems removeObject:sender.domainEntry];
+    [domainRecordCaaItems removeObject:sender.domainEntry];
     [self setLookupForDomainEntries];
     [domainOutline reloadData];
 }
 
+// A field is matched to the entry by its placeholder. A view without one --
+// nil from the cib, an empty string when made in code -- is a label and is
+// left alone.
 - (void)objectValuesForView:(CPView)view entry:(id)domainEntry
 {
-    if ([view respondsToSelector:@selector(placeholderString)] && [view placeholderString] != nil)
+    if ([view respondsToSelector:@selector(placeholderString)] && [view placeholderString])
     {
         var value = @"";
         switch ([view placeholderString])
@@ -104,6 +110,15 @@
         case @"port":
             value = [domainEntry port];
             break;
+        case @"flag":
+            value = [domainEntry flag];
+            break;
+        case @"tag":
+            value = [domainEntry tag];
+            break;
+        case @"value":
+            value = [domainEntry value];
+            break;
         }
         [view setObjectValue:value];
     }
@@ -111,7 +126,7 @@
 
 - (void)objectValuesFromView:(CPView)view entry:(id)domainEntry
 {
-    if ([view respondsToSelector:@selector(placeholderString)] && [view placeholderString] != nil)
+    if ([view respondsToSelector:@selector(placeholderString)] && [view placeholderString])
     {
         switch ([view placeholderString])
         {
@@ -144,6 +159,15 @@
             break;
         case @"port":
             [domainEntry setPort:[view objectValue]];
+            break;
+        case @"flag":
+            [domainEntry setFlag:[view objectValue]];
+            break;
+        case @"tag":
+            [domainEntry setTag:[view objectValue]];
+            break;
+        case @"value":
+            [domainEntry setValue:[view objectValue]];
             break;
         }
     }
@@ -202,7 +226,7 @@
 @implementation DMDomainRecordsOutlineController (OutlineProtocol)
 - (int)outlineView:(CPOutlineView)outlineView numberOfChildrenOfItem:(id)item
 {
-    var count = 6; // 0: A, 1: AAAA, 2: CNAME, 3: MX, 4: TXT, 5: SRV
+    var count = 7; // 0: A, 1: AAAA, 2: CNAME, 3: MX, 4: TXT, 5: SRV, 6: CAA
     if (item != nil)
     {
         if ([item respondsToSelector:CPSelectorFromString(@"items")])
@@ -239,6 +263,9 @@
             break;
         case 5:
             result = [[self domainRecord] srv];
+            break;
+        case 6:
+            result = [[self domainRecord] caa];
             break;
         }
     } else {
@@ -283,6 +310,9 @@
             break;
         case @"SRV":
             [[view textField] setStringValue:[[self domainRecord] srv].label];
+            break;
+        case @"CAA":
+            [[view textField] setStringValue:[[self domainRecord] caa].label];
             break;
         }
     } else {
