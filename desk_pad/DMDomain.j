@@ -205,6 +205,20 @@
     }];
     srv_array.sort(createCompare('name'));
 
+    // A space before or after a name or value is never meant. The edit field
+    // does not show it, so it used to be saved back unseen.
+    [a_array, aaaa_array, cname_array, mx_array, txt_array, srv_array].forEach(
+        function(records) {
+            records.forEach(function(record) {
+                for (var key in record)
+                {
+                    if (typeof record[key] == "string")
+                        record[key] = record[key].trim();
+                }
+            });
+        }
+    );
+
     var json = {},
         couchKeys = ["_id", "_rev", "_attachments", "version", "active_rev", "prev_active_rev", "state","domain", "nameservers", "hostmaster", "refresh",
                      "retry", "expire", "ttl", "client_id", "template_id", "a", "aaaa", "cname", "mx", "txt", "srv"],
@@ -220,6 +234,77 @@
     }
     json['type'] = [[self class] underscoreName];
     return json;
+}
+
+// What PowerDNS would refuse in this document, one line each; empty when it
+// is fine. The same rules as document_problems() in desk/plugin/dns/dnsbase.py,
+// which dns-check runs -- keep the two in step.
+- (CPArray)problems
+{
+    var json = [self attributes],
+        zone = json.domain,
+        records = [],
+        problems = [];
+
+    if (!zone)
+        return problems;
+
+    // Function expressions closed with a semicolon: the Objective-J compiler
+    // turns a declaration into an assignment, and without the semicolon the
+    // next line starting with "(" would be read as a call of it.
+    // A value that was never edited can be a number or missing.
+    var text = function(value) {
+        return value == null ? "" : String(value);
+    };
+    var inZone = function(name) {
+        name = text(name);
+        if (name.slice(-1) == ".")
+            return name.slice(0, -1);
+        if (name == "@")
+            return zone;
+        return name + "." + zone;
+    };
+    var srvName = function(name) {
+        name = text(name).replace(/\.+$/, "");
+        if (name == zone || name.slice(-zone.length - 1) == "." + zone)
+            return name;
+        return name + "." + zone;
+    };
+    (json.a || []).forEach(function(r) { records.push(["A", inZone(r.host), r.ip]); });
+    (json.aaaa || []).forEach(function(r) { records.push(["AAAA", inZone(r.host), r.ipv6]); });
+    (json.cname || []).forEach(function(r) { records.push(["CNAME", inZone(r.alias), r.host]); });
+    (json.mx || []).forEach(function(r) { records.push(["MX", zone, r.host]); });
+    (json.txt || []).forEach(function(r) { records.push(["TXT", inZone(r.name), r.content]); });
+    (json.srv || []).forEach(function(r) { records.push(["SRV", srvName(r.name), r.targethost]); });
+
+    var seen = {},
+        typesAt = {};
+    records.forEach(function(record) {
+        var type = record[0],
+            name = record[1],
+            value = text(record[2]),
+            label = type + " " + name,
+            key = [type, name, value].join("|");
+        if (name.indexOf(" ") >= 0 || (type != "TXT" && value.indexOf(" ") >= 0))
+            problems.push(label + ": a space in the name or value");
+        if (name != zone && name.slice(-zone.length - 1) != "." + zone)
+            problems.push(label + ": name is outside the zone");
+        if (seen[key])
+            problems.push(label + ": '" + value + "' is there twice");
+        seen[key] = true;
+        (typesAt[name] = typesAt[name] || []).push(type);
+    });
+    for (var name in typesAt)
+    {
+        var types = typesAt[name];
+        if (types.indexOf("CNAME") < 0)
+            continue;
+        if (name == zone)
+            problems.push("CNAME " + name + ": not allowed at the zone itself");
+        else if (types.length > 1)
+            problems.push("CNAME " + name + ": the name also has other records");
+    }
+    return problems;
 }
 
 + (id)couchId

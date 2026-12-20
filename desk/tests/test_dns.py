@@ -22,7 +22,7 @@ import httpx
 from desk import Worker
 from desk.plugin.base import Updater
 from desk.plugin.dns.dnsbase import (
-    DnsBase, DnsValidator, from_fqdn, to_fqdn
+    DnsBase, DnsValidator, document_problems, from_fqdn, to_fqdn
 )
 from desk.plugin.dns.powerdns import Powerdns, txt_content, txt_value
 from desk.utils import AttributeDict, CouchDBClient, ObjectDict
@@ -268,6 +268,83 @@ class DnsValidatorTestCase(unittest.TestCase):
                'a': [{'host': 'www', 'ip': '172.17.1.20'}]}
 
         self.assertTrue(self.validator(doc=doc).do_check())
+
+
+class DocumentProblemsTest(unittest.TestCase):
+    """Documents PowerDNS refuses as a whole.
+
+    Rebuilding every zone turned up three such documents whose zones
+    `dns-check` had passed: each record was answered, so nothing was said.
+    """
+
+    def problems(self, **records):
+        return document_problems({'domain': 'test.ch', **records})
+
+    def test_a_clean_document_has_none(self):
+        self.assertEqual(self.problems(
+            a=[{'host': '@', 'ip': '1.2.3.4'}, {'host': 'www', 'ip': '1.2.3.4'}],
+            cname=[{'alias': 'blog', 'host': 'www'}],
+            mx=[{'host': 'mx1.test.ch', 'priority': 10}],
+            txt=[{'name': '@', 'content': 'v=spf1 a mx -all'}],
+            srv=[{'name': '_sip._tcp', 'targethost': 'sip.test.ch',
+                  'priority': 1, 'weight': 1, 'port': 5060}],
+        ), [])
+
+    def test_a_name_with_a_cname_and_another_record(self):
+        self.assertEqual(self.problems(
+            a=[{'host': 'gal', 'ip': '1.2.3.4'}],
+            cname=[{'alias': 'gal', 'host': 'www'}],
+        ), ['CNAME gal.test.ch: the name also has other records (A)'])
+
+    def test_two_cnames_at_one_name(self):
+        self.assertEqual(self.problems(cname=[
+            {'alias': 'gal', 'host': 'www'}, {'alias': 'gal', 'host': 'web'},
+        ]), ['CNAME gal.test.ch: the name also has other records (CNAME)'])
+
+    def test_a_cname_at_the_zone_itself(self):
+        self.assertEqual(
+            self.problems(cname=[{'alias': '@', 'host': 'www'}]),
+            ['CNAME test.ch: not allowed at the zone itself'],
+        )
+
+    def test_the_same_record_twice(self):
+        self.assertEqual(self.problems(a=[
+            {'host': 'www', 'ip': '1.2.3.4'}, {'host': 'www', 'ip': '1.2.3.4'},
+        ]), ["A www.test.ch: '1.2.3.4' is there twice"])
+
+    def test_a_variable_that_doubles_a_literal_address(self):
+        doc = {'domain': 'test.ch', 'a': [
+            {'host': 'www', 'ip': '1.2.3.4'}, {'host': 'www', 'ip': '$ip_web'},
+        ]}
+        self.assertEqual(
+            document_problems(doc, {'$ip_web': '1.2.3.4'}),
+            ["A www.test.ch: '1.2.3.4' is there twice"],
+        )
+
+    def test_a_name_outside_the_zone(self):
+        self.assertEqual(
+            self.problems(cname=[{'alias': 'other.ch.', 'host': 'www'}]),
+            ['CNAME other.ch: name is outside the zone'],
+        )
+
+    def test_a_space_in_a_name_or_target_but_not_in_txt_content(self):
+        self.assertEqual(self.problems(
+            cname=[{'alias': 'www', 'host': ' web.test.ch.'}],
+            txt=[{'name': '@', 'content': 'v=spf1 a mx -all'}],
+        ), ['CNAME www.test.ch: a space in the name or value'])
+
+    def test_dns_check_reports_them_without_asking_the_nameserver(self):
+        doc = {
+            'domain': 'test', 'nameservers': [],
+            'a': [{'host': 'gal', 'ip': '1.2.3.4'}],
+            'cname': [{'alias': 'gal', 'host': 'www'}],
+        }
+        validator = DnsValidator(doc, resolver=StubResolver())
+
+        self.assertFalse(validator.do_check())
+        self.assertEqual(validator.mismatches, [
+            'document: CNAME gal.test: the name also has other records (A)'
+        ])
 
 
 class FqdnTestCase(unittest.TestCase):
